@@ -259,6 +259,45 @@ pub fn is_question(text: &str) -> bool {
     t.ends_with('?') || Q.iter().any(|q| t.starts_with(q)) || t == "hi"
 }
 
+/// Spoken answers stay short: the first two sentences.
+pub fn two_sentences(t: &str) -> String {
+    let mut out = String::new();
+    let mut n = 0;
+    for (i, c) in t.char_indices() {
+        if matches!(c, '.' | '!' | '?') && t[i + 1..].starts_with(' ') {
+            n += 1;
+            if n == 2 {
+                out = t[..=i].to_string();
+                break;
+            }
+        }
+    }
+    if out.is_empty() {
+        t.trim().to_string()
+    } else {
+        out
+    }
+}
+
+/// A one-click instruction ("click Images", "tap the blue button").
+pub fn single_click(goal: &str) -> bool {
+    let t = goal.trim().to_lowercase();
+    let n = t.split_whitespace().count();
+    n <= 6
+        && [
+            "click ",
+            "tap ",
+            "select ",
+            "press the ",
+            "choose ",
+            "hit the ",
+        ]
+        .iter()
+        .any(|p| t.starts_with(p))
+        && !t.contains(" and ")
+        && !t.contains(" then ")
+}
+
 /// A short text view of the screen for laya-cua (trained on <= 1,800 chars).
 fn screen_text(title: &str, els: &[Element]) -> String {
     let mut s = format!("{title} window.");
@@ -461,13 +500,13 @@ pub fn run(
         let list = element_list(&tree.elements, frame.width, frame.height);
         // LFM3-1.7B, the brain: answer, open something, or act on the element list.
         if action.is_none() && mind && look.is_none() {
-            match brain.think(goal, &title, &list, &hint, &history) {
+            match brain.think(goal, &title, &list, &hint, &history, question) {
                 Ok((call, t)) => {
                     host.event(Event::Model(t.clone()));
                     let s = |k: &str| call.args[k].as_str().unwrap_or_default().to_string();
                     match call.name.as_str() {
                         "answer" => {
-                            let text = s("text");
+                            let text = two_sentences(&s("text"));
                             finish(host, "says", &text, text.clone());
                             return Ok(());
                         }
@@ -504,6 +543,13 @@ pub fn run(
                 Some(w) if w != goal => format!("{goal} (look for: {w})"),
                 _ => goal.to_string(),
             };
+            let g = if question {
+                format!(
+                    "Answer this question about the screen in one or two sentences, then call done with the answer as the summary: {g}"
+                )
+            } else {
+                g
+            };
             let (call, t) = brain.plan(&g, &frame.jpeg, &title, &list, &history)?;
             how = format!("LFM3-Omni {} ms", t.total_ms as u64);
             host.event(Event::Model(t));
@@ -511,6 +557,16 @@ pub fn run(
             if call.name == "done" {
                 let text = call.args["summary"].as_str().unwrap_or("done").to_string();
                 finish(host, "done", &text, format!("\u{2713} {text}"));
+                return Ok(());
+            }
+            if question {
+                // Questions never click; whatever it saw is the answer.
+                let text = call.args["summary"]
+                    .as_str()
+                    .or(call.args["text"].as_str())
+                    .unwrap_or("I am not sure.")
+                    .to_string();
+                finish(host, "says", &text, text.clone());
                 return Ok(());
             }
             action = to_action(&call.name, &call.args);
@@ -549,9 +605,14 @@ pub fn run(
             format!("{what} \u{b7} {how}"),
         ));
         our_cursor = exec.cursor().ok();
+        // "click the Images link": one grounded click is the whole task.
+        if single_click(goal) && matches!(a, Action::ClickElement { .. }) {
+            speech::say("Done.");
+            return Ok(());
+        }
         let opened = matches!(a, Action::Launch { .. });
         history.push(what);
-        if opened && history.len() == 1 && goal.split_whitespace().count() <= 4 {
+        if opened && (question || (history.len() == 1 && goal.split_whitespace().count() <= 6)) {
             speech::say("On it.");
             return Ok(()); // "open youtube": nothing left to do
         }
@@ -617,6 +678,19 @@ mod tests {
         let (fa, fb) = (observe::fingerprint(&a), observe::fingerprint(&b));
         assert_eq!(observe::changed(&fa, &fa), 0.0);
         assert!(observe::changed(&fa, &fb) > 0.2);
+    }
+
+    #[test]
+    fn short_answers() {
+        assert_eq!(two_sentences("One. Two. Three."), "One. Two.");
+        assert_eq!(two_sentences("Just one"), "Just one");
+    }
+
+    #[test]
+    fn one_click_goals() {
+        assert!(single_click("Click the Images link."));
+        assert!(!single_click("click images and then open the first one"));
+        assert!(!single_click("open youtube"));
     }
 
     #[test]

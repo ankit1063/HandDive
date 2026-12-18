@@ -279,7 +279,8 @@ Each turn you get what the user said, the active window, a numbered list of the 
 elements on screen (read from the screenshot with the accessibility tree and OCR),
 a hint from a small action model, and the steps done so far.
 Call exactly one tool:
-- If the user asks a question or chats, call answer with a short spoken reply (1-3 sentences).
+- If the user asks a question or chats, call answer with a short spoken reply: at most two
+  plain sentences, no lists, no guessing. If you are not sure, say so, or use web_search.
 - To open an app, folder or website use open_app, open_url or web_search: they are instant.
 - Otherwise do the single next step with click_element / type_into (by element id),
   type_text, press_keys or scroll.
@@ -597,8 +598,24 @@ impl Brain {
         elements: &str,
         hint: &str,
         history: &[String],
+        question: bool,
     ) -> Result<(Call, Timing), String> {
         self.ensure_mind()?;
+        // A question gets an answer (or a search), never a click.
+        let tools = if question {
+            let keep = ["answer", "open_app", "open_url", "web_search", "look"];
+            Value::Array(
+                mind_tools()
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|t| keep.contains(&t["function"]["name"].as_str().unwrap_or("")))
+                    .cloned()
+                    .collect(),
+            )
+        } else {
+            mind_tools()
+        };
         let prompt = format!(
             "User said: {said}\nActive window: {title}\nOn screen:\n{elements}\nAction model hint: {hint}\nSteps so far:\n{}\nCall one tool.",
             steps(history)
@@ -610,7 +627,7 @@ impl Brain {
                     { "role": "system", "content": MIND },
                     { "role": "user", "content": prompt }
                 ],
-                "tools": mind_tools(), "temperature": 0, "max_tokens": 200
+                "tools": tools, "temperature": 0, "max_tokens": 200
             }),
         )?;
         Ok((first_call(&v), t))

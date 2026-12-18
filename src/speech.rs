@@ -8,6 +8,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static SPEAKING: AtomicBool = AtomicBool::new(false);
 static MUTED: AtomicBool = AtomicBool::new(false);
+/// While Ava handles a turn, replies are collected for her to speak instead.
+static CAPTURE: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
+
+/// Start collecting what would be said (for Ava's lip-synced voice).
+pub fn begin_capture() {
+    *CAPTURE.lock().unwrap() = Some(vec![]);
+}
+
+/// Stop collecting and return the lines.
+pub fn end_capture() -> Vec<String> {
+    CAPTURE.lock().unwrap().take().unwrap_or_default()
+}
+
+/// Windows' voice rendered to mono samples at `rate` Hz (for Ava's lip-sync).
+pub fn synthesize(text: &str, rate: u32) -> Option<Vec<f32>> {
+    let (pcm, from) = imp::synthesize(&clean(text))?;
+    Some(crate::voice::resample(&pcm, from, rate))
+}
 
 fn tx() -> &'static Sender<String> {
     static TX: OnceLock<Sender<String>> = OnceLock::new();
@@ -24,7 +42,14 @@ fn tx() -> &'static Sender<String> {
 /// Say `text` out loud, cutting off whatever is being said now.
 pub fn say(text: impl Into<String>) {
     let t: String = text.into();
-    if MUTED.load(Ordering::Relaxed) || t.trim().is_empty() {
+    if t.trim().is_empty() {
+        return;
+    }
+    if let Some(c) = CAPTURE.lock().unwrap().as_mut() {
+        c.push(clean(&t));
+        return;
+    }
+    if MUTED.load(Ordering::Relaxed) {
         return;
     }
     let _ = tx().try_send(clean(&t));
@@ -48,6 +73,49 @@ pub fn set_muted(m: bool) {
 
 pub fn muted() -> bool {
     MUTED.load(Ordering::Relaxed)
+}
+
+/// SAPI markup asking for a female voice (Ava's), falling back to any voice.
+fn female_xml(text: &str) -> String {
+    let esc = text
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    format!("<voice optional=\"Gender=Female\">{esc}</voice>")
+}
+
+/// PCM16 WAV (any channel count) -> mono f32 and its sample rate.
+fn parse_wav(b: &[u8]) -> Option<(Vec<f32>, u32)> {
+    if b.len() < 44 || &b[0..4] != b"RIFF" {
+        return None;
+    }
+    let (mut i, mut ch, mut rate, mut bits) = (12usize, 1usize, 16_000u32, 16u16);
+    while i + 8 <= b.len() {
+        let id = &b[i..i + 4];
+        let len = u32::from_le_bytes(b[i + 4..i + 8].try_into().ok()?) as usize;
+        let body = b.get(i + 8..(i + 8 + len).min(b.len()))?;
+        if id == b"fmt " && body.len() >= 16 {
+            ch = u16::from_le_bytes([body[2], body[3]]).max(1) as usize;
+            rate = u32::from_le_bytes(body[4..8].try_into().ok()?);
+            bits = u16::from_le_bytes([body[14], body[15]]);
+        } else if id == b"data" {
+            if bits != 16 {
+                return None;
+            }
+            let pcm = body
+                .chunks_exact(2 * ch)
+                .map(|f| {
+                    f.chunks_exact(2)
+                        .map(|s| i16::from_le_bytes([s[0], s[1]]) as f32 / 32768.0)
+                        .sum::<f32>()
+                        / ch as f32
+                })
+                .collect();
+            return Some((pcm, rate));
+        }
+        i += 8 + len + (len & 1);
+    }
+    None
 }
 
 /// Strip markdown and symbols a voice would read out literally.
@@ -78,6 +146,34 @@ mod imp {
     };
     use windows::core::{HSTRING, PCWSTR};
 
+    /// WinRT SpeechSynthesizer -> 16-bit WAV -> mono f32.
+    pub fn synthesize(text: &str) -> Option<(Vec<f32>, u32)> {
+        use windows::Media::SpeechSynthesis::SpeechSynthesizer;
+        use windows::Media::SpeechSynthesis::VoiceGender;
+        use windows::Storage::Streams::DataReader;
+        let synth = SpeechSynthesizer::new().ok()?;
+        // Ava's voice: the first female voice installed, else the default.
+        if let Ok(all) = SpeechSynthesizer::AllVoices() {
+            if let Some(v) = all
+                .into_iter()
+                .find(|v| v.Gender().is_ok_and(|g| g == VoiceGender::Female))
+            {
+                let _ = synth.SetVoice(&v);
+            }
+        }
+        let stream = synth
+            .SynthesizeTextToStreamAsync(&HSTRING::from(text))
+            .ok()?
+            .join()
+            .ok()?;
+        let size = stream.Size().ok()? as u32;
+        let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0).ok()?).ok()?;
+        reader.LoadAsync(size).ok()?.join().ok()?;
+        let mut wav = vec![0u8; size as usize];
+        reader.ReadBytes(&mut wav).ok()?;
+        super::parse_wav(&wav)
+    }
+
     pub fn run(rx: Receiver<String>) {
         let voice: Option<ISpVoice> = unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -98,7 +194,7 @@ mod imp {
                     let _ = if text.is_empty() {
                         voice.Speak(PCWSTR::null(), flags, None)
                     } else {
-                        voice.Speak(&HSTRING::from(text), flags, None)
+                        voice.Speak(&HSTRING::from(super::female_xml(&text)), flags | 8, None) // SPF_IS_XML
                     };
                 },
                 Err(RecvTimeoutError::Timeout) => {}
@@ -114,6 +210,9 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
+    pub fn synthesize(_: &str) -> Option<(Vec<f32>, u32)> {
+        None
+    }
     pub fn run(rx: crossbeam_channel::Receiver<String>) {
         for _ in rx.iter() {}
     }
@@ -121,6 +220,15 @@ mod imp {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn parses_wav() {
+        let w = crate::voice::wav(&[0.0, 0.5, -0.5], 22_050);
+        let (pcm, rate) = super::parse_wav(&w).unwrap();
+        assert_eq!(rate, 22_050);
+        assert_eq!(pcm.len(), 3);
+        assert!((pcm[1] - 0.5).abs() < 1e-3);
+    }
+
     #[test]
     fn cleans_markdown() {
         assert_eq!(

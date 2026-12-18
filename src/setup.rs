@@ -178,6 +178,8 @@ pub fn run() -> Result<(), String> {
     )?;
 
     let _ = std::fs::remove_dir_all(&tmp);
+    println!("Ava 3D avatar (townbox/ava, pinned, ~45 MB)");
+    crate::ava::install(&|l| println!("  {l}"))?;
     if std::env::args().any(|a| a == "--no-laya") {
         println!("6/6 laya System 1 skipped (--no-laya); the app sets it up when you turn it on");
     } else {

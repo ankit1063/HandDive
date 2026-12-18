@@ -14,6 +14,7 @@ pub const DOCK_TITLE: &str = "HandDive";
 /// The dock is the app window ("HandDive") or a browser tab showing it.
 fn is_dock(title: &str) -> bool {
     title == DOCK_TITLE
+        || title == "Ava"
         || (title.starts_with("HandDive - ")
             && (title.contains("Edge") || title.contains("Chrome")))
 }
@@ -138,6 +139,31 @@ pub fn focus_window(h: isize) -> bool {
 /// See-through window: `alpha` 255 = solid, lower shows what is behind it.
 pub fn set_opacity(h: isize, alpha: u8) {
     imp::set_opacity(h, alpha)
+}
+
+/// Put another window inside `parent` as a child (no frame), at client
+/// pixels x, y, w, h. Used to show Ava inside the HandDive window.
+pub fn embed(child: isize, parent: isize) {
+    imp::embed(child, parent)
+}
+
+/// Move a child window within its parent's client area (physical pixels).
+pub fn move_child(child: isize, x: i32, y: i32, w: i32, h: i32) {
+    imp::move_child(child, x, y, w, h)
+}
+
+/// Client-area size (physical pixels) and DPI scale of a window.
+pub fn client(h: isize) -> Option<(i32, i32, f32)> {
+    imp::client(h)
+}
+
+pub fn is_window(h: isize) -> bool {
+    imp::is_window(h)
+}
+
+/// Ask a window to close (WM_CLOSE).
+pub fn close_window(h: isize) {
+    imp::close_window(h)
 }
 
 /// Keep a window above the others (without moving it).
@@ -336,6 +362,65 @@ mod imp {
         }
     }
 
+    pub fn embed(child: isize, parent: isize) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, SetParent, SetWindowLongPtrW, WS_CHILD,
+            WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_VISIBLE,
+        };
+        unsafe {
+            let c = hwnd(child);
+            SetWindowLongPtrW(
+                c,
+                GWL_STYLE,
+                (WS_CHILD.0 | WS_VISIBLE.0 | WS_CLIPSIBLINGS.0) as isize,
+            );
+            let ex = GetWindowLongPtrW(c, GWL_EXSTYLE) & !(WS_EX_APPWINDOW.0 as isize);
+            SetWindowLongPtrW(c, GWL_EXSTYLE, ex);
+            let _ = SetParent(c, Some(hwnd(parent)));
+        }
+    }
+
+    pub fn move_child(child: isize, x: i32, y: i32, w: i32, h: i32) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            HWND_TOP, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos,
+        };
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd(child),
+                Some(HWND_TOP),
+                x,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+            );
+        }
+    }
+
+    pub fn client(h: isize) -> Option<(i32, i32, f32)> {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::HiDpi::GetDpiForWindow;
+        use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+        unsafe {
+            let mut r = RECT::default();
+            GetClientRect(hwnd(h), &mut r).ok()?;
+            let dpi = GetDpiForWindow(hwnd(h)).max(96);
+            Some((r.right - r.left, r.bottom - r.top, dpi as f32 / 96.0))
+        }
+    }
+
+    pub fn is_window(h: isize) -> bool {
+        unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd(h))).as_bool() }
+    }
+
+    pub fn close_window(h: isize) {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+        unsafe {
+            let _ = PostMessageW(Some(hwnd(h)), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+
     pub fn set_topmost(h: isize, on: bool) {
         use windows::Win32::UI::WindowsAndMessaging::{
             HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
@@ -394,4 +479,13 @@ mod imp {
     pub fn place_window(_: isize, _: i32, _: i32, _: i32, _: i32, _: bool) {}
     pub fn set_opacity(_: isize, _: u8) {}
     pub fn set_topmost(_: isize, _: bool) {}
+    pub fn close_window(_: isize) {}
+    pub fn embed(_: isize, _: isize) {}
+    pub fn move_child(_: isize, _: i32, _: i32, _: i32, _: i32) {}
+    pub fn client(_: isize) -> Option<(i32, i32, f32)> {
+        None
+    }
+    pub fn is_window(_: isize) -> bool {
+        false
+    }
 }
