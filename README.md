@@ -104,6 +104,16 @@ flowchart LR
 - LFM3-Omni and LFM3-1.7B each run in their own `llama-server` sidecar. Making a fist starts both, so loading overlaps with you talking. Each stops after 8 idle minutes and gives its VRAM back.
 - The laya worker (laya-browser + laya-cua, one Python process on CUDA) works the same way: started on first use, stopped when idle, offline at runtime.
 - Every sidecar lives in a kill-on-close job object, so none can outlive HandDive.
+
+**Built to stay reliable.** After every step HandDive takes a fresh frame and checks it:
+
+- **Did anything change?** A 32×18 thumbnail is compared with the last one. A step that changed nothing is
+  marked so in the history the planner sees, and two such steps in a row stop the command.
+- **Is the plan stale?** If another window came forward while the model was thinking, a click by element
+  id is not sent; HandDive looks again.
+- **Done yet?** laya-cua's "task done" check ends a command as soon as the screen says it is finished.
+- **You stay in charge.** Esc Esc stops everything, 👎 cancels, and moving the mouse yourself pauses a
+  running command.
 - A **GPU semaphore** lets one model job run at a time. While it runs, hand tracking drops to half rate so the two never fight over the card.
 - rune draws the window on the integrated GPU, leaving the RTX for inference.
 

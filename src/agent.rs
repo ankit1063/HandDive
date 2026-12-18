@@ -338,13 +338,49 @@ pub fn run(
         }
     };
     let epoch = platform::stop_epoch();
-    let (mut history, mut laya_hist) = (vec![], vec![]);
+    let (mut history, mut laya_hist): (Vec<String>, Vec<Value>) = (vec![], vec![]);
     let mut look: Option<String> = None;
+    // Reliability: fresh frame after every step, "did it change?", "is the
+    // window still the one we planned on?", and "did you take the mouse?".
+    let mut prev_fp: Option<Vec<u8>> = None;
+    let mut still = 0;
+    let mut our_cursor: Option<(i32, i32)> = None;
     for _step in 0..8 {
         if host.cancelled() || platform::stop_epoch() != epoch {
             return Err("stopped".into());
         }
+        if let (Some((x0, y0)), Ok((x, y))) = (our_cursor, exec.cursor()) {
+            if (x - x0).abs() + (y - y0).abs() > 60 && !platform::hand_moved_within(800) {
+                finish(
+                    host,
+                    "note",
+                    "Paused. You moved the mouse.",
+                    "Paused: you moved the mouse, so I stopped.".into(),
+                );
+                return Ok(());
+            }
+        }
         let frame = observe::capture(1024, 70)?;
+        let fp = observe::fingerprint(&frame.full);
+        if let (Some(p), Some(last)) = (&prev_fp, history.last_mut()) {
+            if observe::changed(p, &fp) < 0.004 {
+                still += 1;
+                last.push_str(" (nothing visible changed)");
+                if still >= 2 {
+                    finish(
+                        host,
+                        "note",
+                        "The screen is not changing, so I stopped.",
+                        "Stopped: two steps in a row changed nothing on screen.".into(),
+                    );
+                    return Ok(());
+                }
+            } else {
+                still = 0;
+            }
+        }
+        prev_fp = Some(fp);
+        let planned_on = platform::target();
         let mut tree = observe::elements(platform::target(), 400, 150);
         if tree.elements.len() < 25 {
             // Chromium-based apps build their accessibility tree on the first
@@ -484,7 +520,17 @@ pub fn run(
         }
         let a = action.unwrap();
         let what = describe(&a, &tree.elements);
-        if history.last() == Some(&what) {
+        let by_element = matches!(a, Action::ClickElement { .. } | Action::FillElement { .. });
+        if by_element && platform::target() != planned_on {
+            // Stale: another window came forward while we were planning.
+            host.event(Event::Log(
+                "note",
+                "The window changed; looking again.".into(),
+            ));
+            prev_fp = None;
+            continue;
+        }
+        if history.last().is_some_and(|h| h.starts_with(what.as_str())) {
             host.event(Event::Log(
                 "note",
                 format!("Stopped: the model repeated \u{201c}{what}\u{201d}."),
@@ -502,6 +548,7 @@ pub fn run(
             },
             format!("{what} \u{b7} {how}"),
         ));
+        our_cursor = exec.cursor().ok();
         let opened = matches!(a, Action::Launch { .. });
         history.push(what);
         if opened && history.len() == 1 && goal.split_whitespace().count() <= 4 {
@@ -556,6 +603,20 @@ mod tests {
             None
         );
         assert_eq!(lexical("Find the weather", &els), None);
+    }
+
+    #[test]
+    fn screen_change() {
+        let a = image::RgbaImage::from_pixel(64, 36, image::Rgba([20, 20, 20, 255]));
+        let mut b = a.clone();
+        for x in 0..32 {
+            for y in 0..18 {
+                b.put_pixel(x, y, image::Rgba([240, 240, 240, 255]));
+            }
+        }
+        let (fa, fb) = (observe::fingerprint(&a), observe::fingerprint(&b));
+        assert_eq!(observe::changed(&fa, &fa), 0.0);
+        assert!(observe::changed(&fa, &fb) > 0.2);
     }
 
     #[test]

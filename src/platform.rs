@@ -23,6 +23,16 @@ static TARGET_TITLE: Mutex<String> = Mutex::new(String::new());
 static STOPPED_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 static STOP_EPOCH: AtomicU64 = AtomicU64::new(0);
 static TRACKING: AtomicBool = AtomicBool::new(false);
+static HAND_MOVE_MS: AtomicU64 = AtomicU64::new(0);
+
+/// The hand tracker moved the cursor just now (so a cursor jump is not "you").
+pub fn note_hand_move() {
+    HAND_MOVE_MS.store(now_ms(), Ordering::Relaxed);
+}
+
+pub fn hand_moved_within(ms: u64) -> bool {
+    now_ms().saturating_sub(HAND_MOVE_MS.load(Ordering::Relaxed)) < ms
+}
 
 pub fn now_ms() -> u64 {
     SystemTime::now()

@@ -263,10 +263,13 @@ fn apply(intents: &mut Vec<Intent>, scripted: bool) {
     let live = s.live.load(Ordering::Relaxed);
     for it in intents.drain(..) {
         match it {
-            Intent::Move(x, y) if live => act(Action::Move {
-                x: x as f64,
-                y: y as f64,
-            }),
+            Intent::Move(x, y) if live => {
+                platform::note_hand_move();
+                act(Action::Move {
+                    x: x as f64,
+                    y: y as f64,
+                })
+            }
             Intent::Click if live => act(Action::Click {
                 x: None,
                 y: None,
