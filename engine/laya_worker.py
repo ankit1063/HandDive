@@ -21,13 +21,15 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 REPO = "cklxx/laya-browser"
+# Pinned: the wrapper below is Python code that gets executed, so never take "main".
+REVISION = "645cf366a2ae35f1086e8c20eff48f909bb49206"
 
 
 def load(device=None):
     """Load laya-browser through the repo's own wrapper so inputs match training."""
     from huggingface_hub import hf_hub_download
 
-    path = hf_hub_download(REPO, "laya_browser.py")
+    path = hf_hub_download(REPO, "laya_browser.py", revision=REVISION)
     spec = importlib.util.spec_from_file_location("laya_browser", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)

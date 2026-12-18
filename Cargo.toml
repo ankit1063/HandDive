@@ -1,6 +1,6 @@
 [package]
 name = "handdive"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Hand gestures + voice, on-device computer control: rune UI, ONNX hand tracking, LFM3-Omni on CUDA"
 license = "MIT"

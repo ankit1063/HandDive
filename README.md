@@ -27,6 +27,31 @@ The hand is scripted (<code>handdive --demo</code>): a recorder can't raise one,
 
 ---
 
+## Where the idea came from
+
+HandDive started as a small browser game: **Neon Survival**, a full-screen fruit-slicing game where
+your index finger, tracked by the webcam, is the blade. It is still in the repo as
+[`extras/neon-playground.html`](extras/neon-playground.html).
+
+Playing it showed something useful: a fingertip tracked at camera speed is already precise enough
+to aim at things on a screen. If it can slice a watermelon, it can move a cursor and click a button.
+
+At the same time, [DeskDive](https://github.com/lymvista/DeskDive) and
+[freefall](https://github.com/walidboulanouar/freefall) were showing what voice-driven desktop agents
+can do: you talk, a model reads the screen, an executor clicks. They are voice-only, though, and they
+usually lean on cloud models.
+
+HandDive puts the two together:
+
+- **Hands** for everything that should feel instant: moving, clicking, dragging, scrolling.
+- **Voice** for everything that needs understanding.
+- **All of it on your own hardware.** [LFM3-Omni](https://huggingface.co/LiquidAI/LFM3-Omni-2B) hears
+  and sees on your GPU, and [laya-browser](https://huggingface.co/cklxx/laya-browser) can make fast
+  single-step decisions.
+
+The first version ran in the browser on WebGPU. It worked, but it ate too many resources on a laptop,
+so HandDive became the native Rust app it is today.
+
 ## Why HandDive
 
 [DeskDive](https://github.com/lymvista/DeskDive) and [freefall](https://github.com/walidboulanouar/freefall)
@@ -168,6 +193,16 @@ extras/          the original neon slicing game HandDive grew out of
 - Primary display only.
 - LFM3-Omni is a 2B general model, not a computer-use specialist. It is quick but sometimes picks a weak step, so HandDive tries exact matches first and stops if the model repeats itself.
 - The gestures were tuned with a scripted hand and a short live check. Thresholds (`PINCH_ON`, `ZONE`) live at the top of `src/gestures.rs`.
+
+## Support HandDive
+
+If HandDive is useful to you, you can support its development over UPI (India):
+
+**UPI ID: `ankit34567@oksbi`**
+
+Paying from a phone? [Open in your UPI app](upi://pay?pa=ankit34567@oksbi&pn=Ankit&cu=INR).
+
+Stars, issues and pull requests help too.
 
 ## Credits and licenses
 
