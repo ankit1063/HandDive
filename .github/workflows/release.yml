@@ -25,7 +25,7 @@ jobs:
           Compress-Archive -Path $n -DestinationPath "$n.zip"
           Get-FileHash "$n.zip", "$n/handdive.exe" -Algorithm SHA256 |
             ForEach-Object { "$($_.Hash.ToLower()) *$(Split-Path $_.Path -Leaf)" } | Set-Content SHA256SUMS.txt
-      - uses: actions/attest-build-provenance@v2
+      - uses: actions/attest-build-provenance@v4
         with:
           subject-path: "handdive-*.zip"
       - name: Publish
