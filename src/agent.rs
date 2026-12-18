@@ -537,18 +537,24 @@ pub fn run(
                 )),
             }
         }
+        // A question the brain could not answer from the element list: the
+        // eyes look at the screenshot and answer in words.
+        if action.is_none() && question {
+            let (text, t) = brain.describe(goal, &frame.jpeg, &title)?;
+            host.event(Event::Model(t));
+            let text = if text.is_empty() {
+                "I am not sure.".to_string()
+            } else {
+                two_sentences(&text)
+            };
+            finish(host, "says", &text, text.clone());
+            return Ok(());
+        }
         // LFM3-Omni, the eyes: reads the screenshot itself.
         if action.is_none() {
             let g = match &look {
                 Some(w) if w != goal => format!("{goal} (look for: {w})"),
                 _ => goal.to_string(),
-            };
-            let g = if question {
-                format!(
-                    "Answer this question about the screen in one or two sentences, then call done with the answer as the summary: {g}"
-                )
-            } else {
-                g
             };
             let (call, t) = brain.plan(&g, &frame.jpeg, &title, &list, &history)?;
             how = format!("LFM3-Omni {} ms", t.total_ms as u64);
@@ -557,16 +563,6 @@ pub fn run(
             if call.name == "done" {
                 let text = call.args["summary"].as_str().unwrap_or("done").to_string();
                 finish(host, "done", &text, format!("\u{2713} {text}"));
-                return Ok(());
-            }
-            if question {
-                // Questions never click; whatever it saw is the answer.
-                let text = call.args["summary"]
-                    .as_str()
-                    .or(call.args["text"].as_str())
-                    .unwrap_or("I am not sure.")
-                    .to_string();
-                finish(host, "says", &text, text.clone());
                 return Ok(());
             }
             action = to_action(&call.name, &call.args);

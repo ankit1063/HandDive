@@ -18,14 +18,23 @@ understanding runs on your **NVIDIA GPU (CUDA)**:
   are the **reflexes**: tiny models that say what kind of step comes next, whether the task is done, and
   which element to click.
 
-An animated avatar shows what it is doing, and the window is see-through and stays on top, so you can watch
-it work on the apps behind it. The UI is [rune](https://github.com/anomalyco/rune).
+**Ava**, a 3D lip-synced avatar ([townbox/ava](https://huggingface.co/spaces/townbox/ava): TalkingHead +
+HeadAudio + Silero VAD), lives inside the HandDive window. Just talk to her, no button to hold: she hears you
+hands-free, HandDive answers or acts with the models above, and she says the result with her lips in sync.
+The window stays on top (and can be see-through), so you can watch it work on the apps behind it. The UI is
+[rune](https://github.com/anomalyco/rune).
 
 ![Rust](https://img.shields.io/badge/Rust-native-orange?logo=rust)
 ![UI](https://img.shields.io/badge/UI-rune-22e4ff)
 ![CUDA](https://img.shields.io/badge/LFM3%20%2B%20laya-CUDA-76b900?logo=nvidia)
 ![Cloud](https://img.shields.io/badge/cloud%20calls-0-3ee58f)
 ![License](https://img.shields.io/badge/license-MIT-blue)
+
+<a href="docs/demo-ava.mp4"><img src="docs/demo-ava.jpg" width="800" alt="HandDive with Ava: a 3D avatar inside the window answers questions and opens YouTube, a search, the weather and This PC by voice"></a>
+
+<sub>▶ <a href="docs/demo-ava.mp4">demo-ava.mp4</a> (64 s, 1 MB, with sound). A real run on an RTX 4070 laptop: Ava hears six spoken
+requests (a recorded voice fed to her mic), HandDive answers and acts with its local models, and she replies with lip-sync.
+Questions, YouTube, a YouTube search, a Google search, "what am I looking at?" and This PC.</sub>
 
 <img src="docs/demo.gif" width="800" alt="HandDive demo: a hand pinches 7 + 8 = on Calculator, then the spoken command Open the Rust playground opens it">
 
@@ -36,7 +45,30 @@ The hand is scripted (<code>handdive --demo</code>): a recorder can't raise one,
 
 ---
 
-## Where the idea came from
+## Ava
+
+Press **👩 Ava** in the window (or start with `handdive --ava`). The first time, HandDive fetches her page
+and 3D model from the Space at a pinned revision (~45 MB) into `%LOCALAPPDATA%\HandDive\ava`. Then:
+
+```mermaid
+flowchart LR
+  MIC["Ava's mic + Silero VAD<br/>(hands-free, barge-in)"] -->|16 kHz turn| BRIDGE["bridge worker<br/>(replaces her WebGPU model)"]
+  BRIDGE -->|127.0.0.1| ASR["LFM3-Omni hears it"]
+  ASR --> AGENT["agent: answer, open, click<br/>LFM3-1.7B · laya · LFM3-Omni"]
+  AGENT -->|reply text| TTS["Windows voice → samples"]
+  TTS --> LIPS["Ava speaks, HeadAudio lip-sync"]
+```
+
+- Nothing runs in the browser but her face and ears: her own 1.6 GB in-browser model is never downloaded.
+  Every answer and action comes from HandDive's models on your NVIDIA GPU.
+- Her page is served from `127.0.0.1` with its web-font links removed, so she makes no outside requests.
+- She is a Chrome (or Edge) app window with its own profile, placed inside the HandDive window as a child.
+  It closes with HandDive, even after a crash.
+- Press **Start talking** once (browsers need one click before a page may use the mic and play sound).
+  Talk over her to interrupt.
+- **Hide Ava** closes her and frees her memory (~250 MB). The small built-in face comes back.
+
+
 
 HandDive started as a small browser game: **Neon Survival**, a full-screen fruit-slicing game where
 your index finger, tracked by the webcam, is the blade. It is still in the repo as
@@ -171,6 +203,8 @@ Press **Start** and put your hand in front of the camera. Other commands:
 - `handdive --dry-run`: log actions instead of performing them.
 - `handdive ask "what is the capital of France?"`: one command or question from the terminal.
 - `handdive say "hello"`: test the voice reply.
+- `handdive --ava`: open with Ava. `HANDDIVE_CHROME_PROFILE=<folder>` makes browser automation use a
+  separate Chrome profile.
 - `handdive bench`: measure this machine.
 - `handdive hands-test --image hand.jpg --out check`: draw the 21 landmarks on a photo.
 - `handdive doctor`: show what HandDive can see.
@@ -239,7 +273,9 @@ src/launch.rs    open apps, folders, sites and searches without a model (no shel
 src/laya.rs      installs the laya Python env with uv and runs the worker as a sidecar
 src/speech.rs    spoken replies (Windows SAPI)
 src/snap.rs      finger-snap detector
-src/avatar.rs    the animated face
+src/avatar.rs    the small animated face (when Ava is hidden)
+src/ava.rs       Ava: fetch, local server, bridge API, window embedding
+assets/ava/      the bridge worker that replaces Ava's in-browser model
 src/observe.rs   screen capture, UI Automation tree, Windows OCR
 src/input.rs     mouse/keyboard executor + safety gate
 src/camera.rs, voice.rs, platform.rs, setup.rs, bench.rs
@@ -278,5 +314,7 @@ HandDive is MIT. It downloads, but does not bundle:
 - ONNX Runtime and DirectML (MIT).
 - [laya-browser](https://huggingface.co/cklxx/laya-browser) and [laya-cua](https://huggingface.co/sodan/laya-cua) (Apache-2.0).
 - [uv](https://github.com/astral-sh/uv) (MIT / Apache-2.0) and PyTorch (BSD-3).
+- Ava's page and avatar from [townbox/ava](https://huggingface.co/spaces/townbox/ava) (TalkingHead, HeadAudio,
+  Silero VAD: MIT). HandDive does not fetch the Space's CC BY-NC sample avatar.
 
 UI by [rune](https://github.com/anomalyco/rune) (MIT). Inspired by DeskDive and freefall.
