@@ -1,0 +1,543 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>HandDive · Warm-up</title>
+    
+    <!-- MediaPipe Libraries -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js" crossorigin="anonymous"></script>
+
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@400;700;900&family=Rajdhani:wght@500;700&display=swap');
+
+        body {
+            margin: 0;
+            padding: 0;
+            overflow: hidden;
+            background-color: #000;
+            font-family: 'Rajdhani', sans-serif;
+            user-select: none;
+            color: white;
+        }
+
+        .bg-gradient {
+            position: absolute;
+            top: 0; left: 0; width: 100%; height: 100%;
+            background: radial-gradient(circle at 50% 50%, #1a0b2e 0%, #000000 100%);
+            z-index: 0;
+        }
+
+        #game-container {
+            position: relative;
+            width: 100vw;
+            height: 100vh;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            z-index: 1;
+        }
+
+        canvas {
+            position: absolute;
+            top: 0; left: 0;
+            width: 100%; height: 100%;
+        }
+
+        #webcam-video {
+            position: absolute;
+            bottom: 20px;
+            right: 20px;
+            width: 160px;
+            height: 120px;
+            border: 2px solid #00ffff;
+            border-radius: 4px;
+            z-index: 10;
+            transform: scaleX(-1);
+            opacity: 0.5;
+        }
+
+        /* HUD - Centered for Single Player */
+        #hud {
+            position: absolute;
+            top: 20px;
+            left: 50%;
+            transform: translateX(-50%);
+            display: flex;
+            gap: 40px;
+            align-items: center;
+            pointer-events: none;
+            z-index: 20;
+            background: rgba(0, 0, 0, 0.6);
+            padding: 10px 30px;
+            border-radius: 50px;
+            border: 1px solid rgba(0, 255, 255, 0.3);
+            backdrop-filter: blur(5px);
+        }
+
+        .hud-item {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+        }
+
+        .label { font-family: 'Orbitron', sans-serif; color: #00ffff; font-size: 0.8rem; letter-spacing: 2px; text-transform: uppercase; }
+        .value { font-family: 'Orbitron', sans-serif; font-size: 3rem; font-weight: 900; line-height: 1; text-shadow: 0 0 10px rgba(0, 255, 255, 0.5); }
+        
+        .lives-box { display: flex; gap: 8px; }
+        .life-heart { font-size: 2rem; filter: drop-shadow(0 0 5px #ff0055); transition: transform 0.1s; }
+        .life-lost { filter: grayscale(100%); opacity: 0.3; transform: scale(0.8); }
+
+        /* Exit Button - Absolute top right */
+        .btn-exit {
+            position: absolute;
+            top: 20px;
+            right: 20px;
+            pointer-events: auto;
+            background: rgba(255, 0, 85, 0.1);
+            border: 1px solid #ff0055;
+            color: #ff0055;
+            padding: 8px 20px;
+            font-family: 'Orbitron', sans-serif;
+            cursor: pointer;
+            text-transform: uppercase;
+            font-weight: bold;
+            transition: all 0.3s;
+            border-radius: 4px;
+            z-index: 30;
+        }
+        .btn-exit:hover { background: #ff0055; color: white; box-shadow: 0 0 20px #ff0055; }
+
+        .overlay {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(0, 0, 0, 0.9);
+            backdrop-filter: blur(10px);
+            z-index: 50;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            text-align: center;
+        }
+        .hidden { display: none !important; }
+
+        h1 { font-family: 'Orbitron', sans-serif; font-size: 5rem; background: linear-gradient(90deg, #00ffff, #ff00ff); -webkit-background-clip: text; -webkit-text-fill-color: transparent; margin: 0 0 20px 0; letter-spacing: 5px; text-transform: uppercase; }
+        p { font-size: 1.3rem; color: #ccc; max-width: 700px; margin-bottom: 40px; line-height: 1.6; }
+
+        .btn-main {
+            background: #fff; border: none; color: #000;
+            padding: 20px 60px; font-family: 'Orbitron', sans-serif; font-size: 1.5rem;
+            cursor: pointer; text-transform: uppercase; font-weight: 900;
+            box-shadow: 0 0 30px rgba(255, 255, 255, 0.4);
+            transition: 0.2s; clip-path: polygon(10% 0, 100% 0, 100% 70%, 90% 100%, 0 100%, 0 30%);
+        }
+        .btn-main:hover { transform: scale(1.05); background: #00ffff; }
+
+        .loader { border: 4px solid rgba(255,255,255,0.1); border-top: 4px solid #00ffff; border-radius: 50%; width: 50px; height: 50px; animation: spin 1s linear infinite; margin-bottom: 20px; }
+        @keyframes spin { 100% { transform: rotate(360deg); } }
+        
+        .floating-text {
+            position: absolute; font-family: 'Orbitron', sans-serif; font-weight: bold; pointer-events: none;
+            animation: floatUp 0.8s ease-out forwards; z-index: 30; text-shadow: 0 0 5px currentColor;
+        }
+        @keyframes floatUp { 0% { opacity: 1; transform: translateY(0) scale(1); } 100% { opacity: 0; transform: translateY(-60px) scale(1.5); } }
+
+        .shake { animation: shake 0.4s cubic-bezier(.36,.07,.19,.97) both; }
+        @keyframes shake { 10%, 90% { transform: translate3d(-4px, 0, 0); } 20%, 80% { transform: translate3d(8px, 0, 0); } 30%, 50%, 70% { transform: translate3d(-16px, 0, 0); } 40%, 60% { transform: translate3d(16px, 0, 0); } }
+    </style>
+</head>
+<body>
+
+<div class="bg-gradient"></div>
+
+<div id="game-container">
+    <canvas id="gameCanvas"></canvas>
+    <video id="webcam-video" playsinline muted></video>
+
+    <div id="hud">
+        <div class="hud-item">
+            <span class="label">Score</span>
+            <span class="value" id="scoreVal">0</span>
+        </div>
+        <div class="hud-item">
+            <span class="label">Lives</span>
+            <div class="lives-box" id="livesContainer">
+                <!-- Hearts generated by JS -->
+            </div>
+        </div>
+    </div>
+
+    <button id="exit-btn" class="btn-exit">ABORT</button>
+
+    <div id="start-screen" class="overlay">
+        <h1>WARM-UP</h1>
+        <p>
+            Use your <strong>Index Finger</strong> to slice across the whole screen.<br>
+            Slice <span style="color:#ff66b2">Hearts</span> to gain <strong>+1 Life</strong>.<br>
+            Avoid Bombs.<br>
+            A quick way to get used to hand tracking before you drive your desktop.
+        </p>
+        <div id="loading-spinner" class="loader hidden"></div>
+        <div id="start-status">System Ready.</div>
+        <br>
+        <button id="start-btn" class="btn-main">START GAME</button>
+    </div>
+
+    <div id="game-over-screen" class="overlay hidden">
+        <h1 style="color:#ff0055; -webkit-text-fill-color: #ff0055;">GAME OVER</h1>
+        <p>Final Score: <span id="final-score" style="color:#00ffff; font-weight:bold;">0</span></p>
+        <button id="restart-btn" class="btn-main">TRY AGAIN</button>
+    </div>
+</div>
+
+<script>
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+const videoElement = document.getElementById('webcam-video');
+const gameContainer = document.getElementById('game-container');
+
+// UI Elements
+const scoreEl = document.getElementById('scoreVal');
+const livesContainer = document.getElementById('livesContainer');
+const finalScoreEl = document.getElementById('final-score');
+const startScreen = document.getElementById('start-screen');
+const gameOverScreen = document.getElementById('game-over-screen');
+const startStatus = document.getElementById('start-status');
+const startBtn = document.getElementById('start-btn');
+const exitBtn = document.getElementById('exit-btn');
+const restartBtn = document.getElementById('restart-btn');
+const loader = document.getElementById('loading-spinner');
+
+// Game Constants
+const GRAVITY = 0.35;
+const FRUIT_RADIUS = 55;
+const BOMB_RADIUS = 45;
+const TRAIL_LENGTH = 12;
+const MAX_LIVES = 5;
+
+// Game State
+let gameRunning = false;
+let score = 0;
+let lives = 3;
+let frameCount = 0;
+let mouseX = 0, mouseY = 0; // Current hand pos
+let lastMouseX = 0, lastMouseY = 0; // Previous hand pos (for line collision)
+let trail = [];
+let fruits = [];
+let particles = [];
+let spawnerRate = 45;
+let cameraStream = null;
+let frameCounterForFace = 0;
+
+// Assets
+const TYPES = [
+    { t: 'fruit', color: '#ff0055', sym: '🍉', pts: 10 },
+    { t: 'fruit', color: '#ffcc00', sym: '🍋', pts: 10 },
+    { t: 'fruit', color: '#ff9900', sym: '🍊', pts: 10 },
+    { t: 'fruit', color: '#cc33ff', sym: '🍇', pts: 10 },
+    { t: 'heart', color: '#ff66b2', sym: '❤', pts: 0 },
+    { t: 'bomb', color: '#333333', sym: '💣', pts: 0 }
+];
+
+/**
+ * RESIZE
+ */
+function resize() {
+    canvas.width = window.innerWidth;
+    canvas.height = window.innerHeight;
+}
+window.addEventListener('resize', resize);
+resize();
+
+/**
+ * CLASSES
+ */
+class Entity {
+    constructor() {
+        this.radius = FRUIT_RADIUS;
+        // Spawn across the WHOLE screen (10% padding from edges)
+        this.x = (canvas.width * 0.1) + Math.random() * (canvas.width * 0.8);
+        this.y = canvas.height + this.radius;
+        
+        // Physics
+        this.vx = (Math.random() - 0.5) * 6; 
+        this.vy = -(Math.random() * 8 + 14 + (score/50));
+        
+        this.rot = Math.random() * Math.PI * 2;
+        this.rotSpeed = (Math.random() - 0.5) * 0.3;
+        
+        const r = Math.random();
+        if (r < 0.1) { this.data = TYPES.find(e => e.t === 'heart'); this.radius = 40; }
+        else if (r < 0.25) { this.data = TYPES.find(e => e.t === 'bomb'); this.radius = BOMB_RADIUS; }
+        else { this.data = TYPES[Math.floor(Math.random() * 4)]; }
+        
+        this.active = true;
+        this.sliced = false;
+    }
+
+    update() {
+        this.x += this.vx; this.y += this.vy; this.vy += GRAVITY; this.rot += this.rotSpeed;
+        if (this.y > canvas.height + 100) this.active = false;
+    }
+
+    draw() {
+        ctx.save();
+        ctx.translate(this.x, this.y);
+        ctx.rotate(this.rot);
+        if(this.data.t !== 'bomb') {
+            ctx.shadowColor = this.data.color; ctx.shadowBlur = 20;
+        }
+        ctx.font = `bold ${this.radius * 2.2}px serif`;
+        ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.fillText(this.data.sym, 0, 0);
+        ctx.restore();
+    }
+}
+
+class Particle {
+    constructor(x, y, col) {
+        this.x = x; this.y = y; this.col = col;
+        const angle = Math.random() * Math.PI * 2;
+        const speed = Math.random() * 8 + 2;
+        this.vx = Math.cos(angle) * speed; this.vy = Math.sin(angle) * speed;
+        this.life = 1.0; this.decay = Math.random() * 0.04 + 0.02;
+    }
+    update() {
+        this.x += this.vx; this.y += this.vy; this.vy += GRAVITY * 0.5; this.life -= this.decay;
+    }
+    draw() {
+        ctx.globalAlpha = Math.max(0, this.life);
+        ctx.fillStyle = this.col; ctx.beginPath();
+        ctx.arc(this.x, this.y, 6, 0, Math.PI*2); ctx.fill();
+        ctx.globalAlpha = 1;
+    }
+}
+
+/**
+ * MEDIAPIPE
+ */
+const hands = new Hands({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`});
+hands.setOptions({
+    maxNumHands: 1, // Single player
+    modelComplexity: 1, 
+    minDetectionConfidence: 0.5,
+    minTrackingConfidence: 0.5
+});
+hands.onResults(onHandResults);
+
+const faceMesh = new FaceMesh({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`});
+faceMesh.setOptions({ maxNumFaces: 1, refineLandmarks: true, minDetectionConfidence: 0.5, minTrackingConfidence: 0.5 });
+faceMesh.onResults(onFaceResults);
+
+let currentFaceLandmarks = null;
+
+const camera = new Camera(videoElement, {
+    onFrame: async () => {
+        await hands.send({image: videoElement});
+        frameCounterForFace++;
+        if (frameCounterForFace % 5 === 0) {
+            await faceMesh.send({image: videoElement});
+        }
+    },
+    width: 640, height: 480
+});
+
+function onHandResults(results) {
+    if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+        const lm = results.multiHandLandmarks[0][8];
+        
+        // Direct mapping for speed
+        const nx = (1 - lm.x) * canvas.width;
+        const ny = lm.y * canvas.height;
+        
+        mouseX = nx;
+        mouseY = ny;
+    }
+}
+
+function onFaceResults(results) {
+    if (results.multiFaceLandmarks && results.multiFaceLandmarks.length > 0) {
+        currentFaceLandmarks = results.multiFaceLandmarks[0];
+    } else {
+        currentFaceLandmarks = null;
+    }
+}
+
+/**
+ * GAME LOGIC
+ */
+function startGame() {
+    startStatus.classList.add('hidden'); loader.classList.remove('hidden'); startBtn.classList.add('hidden');
+    camera.start().then(() => {
+        startScreen.classList.add('hidden'); gameOverScreen.classList.add('hidden');
+        gameRunning = true; resetGame(); requestAnimationFrame(loop);
+    }).catch(err => {
+        startStatus.textContent = "CAMERA ERROR"; loader.classList.add('hidden');
+    });
+}
+
+function exitGame() {
+    gameRunning = false;
+    if (camera) camera.stop();
+    if (videoElement.srcObject) {
+        videoElement.srcObject.getTracks().forEach(track => track.stop());
+        videoElement.srcObject = null;
+    }
+    startScreen.classList.remove('hidden'); gameOverScreen.classList.add('hidden');
+    startStatus.classList.remove('hidden'); startBtn.classList.remove('hidden');
+    loader.classList.add('hidden'); startStatus.textContent = "System Aborted.";
+    ctx.clearRect(0,0,canvas.width, canvas.height);
+}
+
+function resetGame() {
+    score = 0; lives = 3; frameCount = 0;
+    fruits = []; particles = []; trail = [];
+    // Reset mouse to center so it doesn't start with a huge line
+    mouseX = canvas.width/2; mouseY = canvas.height/2;
+    lastMouseX = mouseX; lastMouseY = mouseY;
+    updateHUD();
+}
+
+function gameOver() {
+    gameRunning = false; finalScoreEl.innerText = score; gameOverScreen.classList.remove('hidden');
+}
+
+function updateHUD() {
+    scoreEl.innerText = score;
+    livesContainer.innerHTML = '';
+    for(let i=0; i<MAX_LIVES; i++) {
+        const heart = document.createElement('span');
+        heart.className = 'life-heart';
+        heart.innerText = '❤';
+        if (i >= lives) heart.classList.add('life-lost');
+        livesContainer.appendChild(heart);
+    }
+}
+
+function spawnLogic() {
+    let rate = Math.max(15, 60 - Math.floor(score / 20));
+    if (frameCount % rate === 0) {
+        const count = Math.floor(Math.random() * 2) + 1;
+        for(let i=0; i<count; i++) fruits.push(new Entity());
+    }
+}
+
+function checkSlice() {
+    // Line Segment Collision Logic
+    const bladeStartX = lastMouseX;
+    const bladeStartY = lastMouseY;
+    const bladeEndX = mouseX;
+    const bladeEndY = mouseY;
+    
+    const bladeLenSq = (bladeEndX - bladeStartX)**2 + (bladeEndY - bladeStartY)**2;
+    
+    if (bladeLenSq < 25) return; // Not moving enough
+
+    // Add trail
+    trail.push({x: mouseX, y: mouseY, life: TRAIL_LENGTH});
+
+    fruits.forEach(f => {
+        if (!f.active || f.sliced) return;
+
+        // Math for point-to-segment distance
+        const t = ((f.x - bladeStartX) * (bladeEndX - bladeStartX) + (f.y - bladeStartY) * (bladeEndY - bladeStartY)) / bladeLenSq;
+        let clampedT = Math.max(0, Math.min(1, t));
+        
+        const closestX = bladeStartX + clampedT * (bladeEndX - bladeStartX);
+        const closestY = bladeStartY + clampedT * (bladeEndY - bladeStartY);
+        
+        const distToBlade = Math.hypot(f.x - closestX, f.y - closestY);
+
+        if (distToBlade < f.radius + 20) {
+            sliceFruit(f);
+        }
+    });
+}
+
+function sliceFruit(f) {
+    f.sliced = true; f.active = false;
+    
+    if (f.data.t === 'bomb') {
+        createParticles(f.x, f.y, '#555'); showFloat("BOOM", f.x, f.y, '#ff0000');
+        gameContainer.classList.add('shake'); setTimeout(()=>gameContainer.classList.remove('shake'), 500);
+        lives--; updateHUD(); if(lives <= 0) gameOver();
+    } else if (f.data.t === 'heart') {
+        createParticles(f.x, f.y, '#ff66b2'); showFloat("+1 LIFE", f.x, f.y, '#ff66b2');
+        lives = Math.min(lives + 1, MAX_LIVES);
+        score += 50; updateHUD();
+    } else {
+        createParticles(f.x, f.y, f.data.color); score += f.data.pts; updateHUD();
+    }
+}
+
+function createParticles(x, y, col) {
+    for(let i=0; i<12; i++) particles.push(new Particle(x, y, col));
+}
+
+function showFloat(txt, x, y, col) {
+    const el = document.createElement('div'); el.className = 'floating-text'; el.innerText = txt;
+    el.style.left = x + 'px'; el.style.top = y + 'px'; el.style.color = col;
+    document.body.appendChild(el); setTimeout(()=>el.remove(), 1000);
+}
+
+/**
+ * DRAWING
+ */
+function drawBlade() {
+    if (trail.length < 2) return;
+    ctx.beginPath(); ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    ctx.shadowColor = '#00ffff'; ctx.shadowBlur = 20; ctx.strokeStyle = '#fff'; ctx.lineWidth = 8;
+    for (let i = 0; i < trail.length - 1; i++) {
+        ctx.moveTo(trail[i].x, trail[i].y); ctx.lineTo(trail[i+1].x, trail[i+1].y);
+    }
+    ctx.stroke();
+    ctx.shadowBlur = 0; ctx.strokeStyle = '#00ffff'; ctx.lineWidth = 4; ctx.stroke();
+    trail.forEach(p => p.life--); trail = trail.filter(p => p.life > 0);
+}
+
+function drawFaceHUD() {
+    if (!currentFaceLandmarks) return;
+    const lm = currentFaceLandmarks;
+    const getPt = (idx) => ({ x: (1 - lm[idx].x) * canvas.width, y: lm[idx].y * canvas.height });
+    const leftEye = getPt(33);
+    const rightEye = getPt(263);
+    ctx.strokeStyle = 'rgba(0, 255, 255, 0.5)'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(leftEye.x, leftEye.y, 20, 0, Math.PI*2); ctx.stroke();
+    ctx.beginPath(); ctx.arc(rightEye.x, rightEye.y, 20, 0, Math.PI*2); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(leftEye.x, leftEye.y); ctx.lineTo(rightEye.x, rightEye.y); ctx.stroke();
+}
+
+function loop() {
+    if (!gameRunning) return;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    frameCount++; spawnLogic(); checkSlice();
+
+    drawFaceHUD();
+
+    fruits.forEach((f, i) => { f.update(); f.draw(); if (!f.active) fruits.splice(i, 1); });
+    particles.forEach((p, i) => { p.update(); p.draw(); if (p.life <= 0) particles.splice(i, 1); });
+    drawBlade();
+    
+    // Cursor
+    if(mouseX > 0) {
+        ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(mouseX, mouseY, 8, 0, Math.PI*2); ctx.fill();
+        ctx.strokeStyle = '#00ffff'; ctx.lineWidth = 2; ctx.stroke();
+    }
+
+    lastMouseX = mouseX;
+    lastMouseY = mouseY;
+
+    requestAnimationFrame(loop);
+}
+
+// Events
+startBtn.addEventListener('click', startGame);
+restartBtn.addEventListener('click', startGame);
+exitBtn.addEventListener('click', exitGame);
+
+</script>
+</body>
+</html>

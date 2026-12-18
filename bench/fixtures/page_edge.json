@@ -1,0 +1,204 @@
+{
+ "actions": [
+  {
+   "id": "e1",
+   "kind": "click",
+   "label": "Minimize",
+   "node": 1,
+   "role": "button"
+  },
+  {
+   "id": "e2",
+   "kind": "click",
+   "label": "Maximize",
+   "node": 2,
+   "role": "button"
+  },
+  {
+   "id": "e3",
+   "kind": "click",
+   "label": "Close",
+   "node": 3,
+   "role": "button"
+  },
+  {
+   "id": "e4",
+   "kind": "click",
+   "label": "Back",
+   "node": 4,
+   "role": "button"
+  },
+  {
+   "id": "e5",
+   "kind": "click",
+   "label": "Refresh",
+   "node": 5,
+   "role": "button"
+  },
+  {
+   "id": "e6",
+   "kind": "click",
+   "label": "View site information",
+   "node": 6,
+   "role": "button"
+  },
+  {
+   "id": "e7",
+   "kind": "fill",
+   "label": "Address and search bar",
+   "node": 7,
+   "role": "textbox"
+  },
+  {
+   "id": "e8",
+   "kind": "click",
+   "label": "Enter Reading mode (F9)",
+   "node": 8,
+   "role": "button"
+  },
+  {
+   "id": "e9",
+   "kind": "click",
+   "label": "Guest profile",
+   "node": 9,
+   "role": "button"
+  },
+  {
+   "id": "e10",
+   "kind": "click",
+   "label": "Settings and more (Alt+F)",
+   "node": 10,
+   "role": "button"
+  },
+  {
+   "id": "e11",
+   "kind": "click",
+   "label": "Manage favorites now",
+   "node": 11,
+   "role": "link"
+  },
+  {
+   "id": "e12",
+   "kind": "fill",
+   "label": "Learn Rust - Rust Programming Language",
+   "node": 12,
+   "role": "textbox"
+  },
+  {
+   "id": "e13",
+   "kind": "click",
+   "label": "Rust Logo Rust",
+   "node": 13,
+   "role": "link"
+  },
+  {
+   "id": "e14",
+   "kind": "click",
+   "label": "Install",
+   "node": 14,
+   "role": "option"
+  },
+  {
+   "id": "e15",
+   "kind": "click",
+   "label": "Learn",
+   "node": 15,
+   "role": "option"
+  },
+  {
+   "id": "e16",
+   "kind": "click",
+   "label": "Playground",
+   "node": 16,
+   "role": "option"
+  },
+  {
+   "id": "e17",
+   "kind": "click",
+   "label": "Tools",
+   "node": 17,
+   "role": "option"
+  },
+  {
+   "id": "e18",
+   "kind": "click",
+   "label": "Governance",
+   "node": 18,
+   "role": "option"
+  },
+  {
+   "id": "e19",
+   "kind": "click",
+   "label": "Funding",
+   "node": 19,
+   "role": "option"
+  },
+  {
+   "id": "e20",
+   "kind": "click",
+   "label": "Community",
+   "node": 20,
+   "role": "option"
+  },
+  {
+   "id": "e21",
+   "kind": "click",
+   "label": "Blog",
+   "node": 21,
+   "role": "option"
+  },
+  {
+   "id": "e22",
+   "kind": "click",
+   "label": "Language",
+   "node": 22,
+   "role": "combobox"
+  },
+  {
+   "id": "e23",
+   "kind": "click",
+   "label": "Search tabs",
+   "node": 23,
+   "role": "button"
+  },
+  {
+   "id": "e24",
+   "kind": "click",
+   "label": "Learn Rust - Rust Programming Language - Memory usage - 31.2 MB",
+   "node": 24,
+   "role": "tab"
+  },
+  {
+   "id": "e25",
+   "kind": "click",
+   "label": "Close tab",
+   "node": 25,
+   "role": "button"
+  },
+  {
+   "id": "e26",
+   "kind": "click",
+   "label": "New Tab",
+   "node": 26,
+   "role": "button"
+  },
+  {
+   "id": "scroll_down",
+   "kind": "scroll",
+   "label": "Scroll down"
+  },
+  {
+   "id": "scroll_up",
+   "kind": "scroll",
+   "label": "Scroll up"
+  },
+  {
+   "id": "press_enter",
+   "kind": "key",
+   "label": "Press Enter"
+  }
+ ],
+ "text": "For quick access, place your favorites here on the favorites bar. Learn Rust Get started with Rust Affectionately nicknamed “the book,” The Rust Programming Language will give you an overview of the language from first principles. You’ll build a few projects along the way, and by the end, you’ll have a solid grasp of the language. If reading multiple hundreds of pages about a language isn’t your style, then Rust By Example has you covered. While the book talks about code with a lot of words, RBE shows off a bunch of code, and keeps the talking to a minimum. It also includes exercises! Alternatively, Rustlings guides you through downloading and setting up the Rust toolchain, and teaches you the basics of reading and writing Rust syntax, on the command line. It's an alternative to Rust by Example that works with your own environment. ",
+ "title": "Learn Rust - Rust Programming Language - [Guest] - Microsoft​ Edge",
+ "url": "app://Learn Rust - Rust Programming Language - [Guest] - Microsoft​ Edge"
+}

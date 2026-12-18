@@ -1,0 +1,274 @@
+{
+ "actions": [
+  {
+   "id": "e1",
+   "kind": "click",
+   "label": "Minimize Calculator",
+   "node": 1,
+   "role": "button"
+  },
+  {
+   "id": "e2",
+   "kind": "click",
+   "label": "Maximize Calculator",
+   "node": 2,
+   "role": "button"
+  },
+  {
+   "id": "e3",
+   "kind": "click",
+   "label": "Close Calculator",
+   "node": 3,
+   "role": "button"
+  },
+  {
+   "id": "e4",
+   "kind": "click",
+   "label": "Open Navigation",
+   "node": 4,
+   "role": "button"
+  },
+  {
+   "id": "e5",
+   "kind": "click",
+   "label": "Open history flyout",
+   "node": 5,
+   "role": "button"
+  },
+  {
+   "id": "e6",
+   "kind": "click",
+   "label": "Clear all memory",
+   "node": 6,
+   "role": "button"
+  },
+  {
+   "id": "e7",
+   "kind": "click",
+   "label": "Memory recall",
+   "node": 7,
+   "role": "button"
+  },
+  {
+   "id": "e8",
+   "kind": "click",
+   "label": "Memory add",
+   "node": 8,
+   "role": "button"
+  },
+  {
+   "id": "e9",
+   "kind": "click",
+   "label": "Memory subtract",
+   "node": 9,
+   "role": "button"
+  },
+  {
+   "id": "e10",
+   "kind": "click",
+   "label": "Memory store",
+   "node": 10,
+   "role": "button"
+  },
+  {
+   "id": "e11",
+   "kind": "click",
+   "label": "Open memory flyout",
+   "node": 11,
+   "role": "button"
+  },
+  {
+   "id": "e12",
+   "kind": "click",
+   "label": "Percent",
+   "node": 12,
+   "role": "button"
+  },
+  {
+   "id": "e13",
+   "kind": "click",
+   "label": "Clear entry",
+   "node": 13,
+   "role": "button"
+  },
+  {
+   "id": "e14",
+   "kind": "click",
+   "label": "Clear",
+   "node": 14,
+   "role": "button"
+  },
+  {
+   "id": "e15",
+   "kind": "click",
+   "label": "Backspace",
+   "node": 15,
+   "role": "button"
+  },
+  {
+   "id": "e16",
+   "kind": "click",
+   "label": "Reciprocal",
+   "node": 16,
+   "role": "button"
+  },
+  {
+   "id": "e17",
+   "kind": "click",
+   "label": "Square",
+   "node": 17,
+   "role": "button"
+  },
+  {
+   "id": "e18",
+   "kind": "click",
+   "label": "Square root",
+   "node": 18,
+   "role": "button"
+  },
+  {
+   "id": "e19",
+   "kind": "click",
+   "label": "Divide by",
+   "node": 19,
+   "role": "button"
+  },
+  {
+   "id": "e20",
+   "kind": "click",
+   "label": "Multiply by",
+   "node": 20,
+   "role": "button"
+  },
+  {
+   "id": "e21",
+   "kind": "click",
+   "label": "Minus",
+   "node": 21,
+   "role": "button"
+  },
+  {
+   "id": "e22",
+   "kind": "click",
+   "label": "Plus",
+   "node": 22,
+   "role": "button"
+  },
+  {
+   "id": "e23",
+   "kind": "click",
+   "label": "Equals",
+   "node": 23,
+   "role": "button"
+  },
+  {
+   "id": "e24",
+   "kind": "click",
+   "label": "Zero",
+   "node": 24,
+   "role": "button"
+  },
+  {
+   "id": "e25",
+   "kind": "click",
+   "label": "One",
+   "node": 25,
+   "role": "button"
+  },
+  {
+   "id": "e26",
+   "kind": "click",
+   "label": "Two",
+   "node": 26,
+   "role": "button"
+  },
+  {
+   "id": "e27",
+   "kind": "click",
+   "label": "Three",
+   "node": 27,
+   "role": "button"
+  },
+  {
+   "id": "e28",
+   "kind": "click",
+   "label": "Four",
+   "node": 28,
+   "role": "button"
+  },
+  {
+   "id": "e29",
+   "kind": "click",
+   "label": "Five",
+   "node": 29,
+   "role": "button"
+  },
+  {
+   "id": "e30",
+   "kind": "click",
+   "label": "Six",
+   "node": 30,
+   "role": "button"
+  },
+  {
+   "id": "e31",
+   "kind": "click",
+   "label": "Seven",
+   "node": 31,
+   "role": "button"
+  },
+  {
+   "id": "e32",
+   "kind": "click",
+   "label": "Eight",
+   "node": 32,
+   "role": "button"
+  },
+  {
+   "id": "e33",
+   "kind": "click",
+   "label": "Nine",
+   "node": 33,
+   "role": "button"
+  },
+  {
+   "id": "e34",
+   "kind": "click",
+   "label": "Decimal separator",
+   "node": 34,
+   "role": "button"
+  },
+  {
+   "id": "e35",
+   "kind": "click",
+   "label": "Positive negative",
+   "node": 35,
+   "role": "button"
+  },
+  {
+   "id": "e36",
+   "kind": "click",
+   "label": "Keep on top",
+   "node": 36,
+   "role": "button"
+  },
+  {
+   "id": "scroll_down",
+   "kind": "scroll",
+   "label": "Scroll down"
+  },
+  {
+   "id": "scroll_up",
+   "kind": "scroll",
+   "label": "Scroll up"
+  },
+  {
+   "id": "press_enter",
+   "kind": "key",
+   "label": "Press Enter"
+  }
+ ],
+ "text": "Calculator Display is 0 Standard Calculator mode ",
+ "title": "Calculator",
+ "url": "app://Calculator"
+}
