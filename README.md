@@ -194,6 +194,16 @@ extras/          the original neon slicing game HandDive grew out of
 - LFM3-Omni is a 2B general model, not a computer-use specialist. It is quick but sometimes picks a weak step, so HandDive tries exact matches first and stops if the model repeats itself.
 - The gestures were tuned with a scripted hand and a short live check. Thresholds (`PINCH_ON`, `ZONE`) live at the top of `src/gestures.rs`.
 
+## Support HandDive
+
+If HandDive is useful to you, you can support its development over UPI (India):
+
+**UPI ID: `ankit34567@oksbi`**
+
+Paying from a phone? [Open in your UPI app](upi://pay?pa=ankit34567@oksbi&pn=Ankit&cu=INR).
+
+Stars, issues and pull requests help too.
+
 ## Credits and licenses
 
 HandDive is MIT. It downloads, but does not bundle:
