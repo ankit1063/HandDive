@@ -1,10 +1,13 @@
-//! The agent loop: instant commands -> laya-browser (System 1, optional) ->
-//! LFM3-Omni (System 2). Every action goes through the safety gate in input.rs.
+//! The agent loop. Fastest first, every action through the safety gate:
+//!   instant keys / open-app-or-site  ->  exact on-screen match  ->
+//!   laya-cua (what kind of step? done yet?)  ->  laya-browser (which element?)  ->
+//!   LFM3-1.7B brain (answer, open, or act on the element list)  ->
+//!   LFM3-Omni eyes (reads the screenshot itself).
 
 use crate::brain::{Brain, Timing};
 use crate::input::{self, Action, Executor};
 use crate::observe::{self, Element};
-use crate::platform;
+use crate::{launch, laya, platform, speech};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -152,6 +155,16 @@ fn describe(a: &Action, els: &[Element]) -> String {
         } => format!("click at {:.0}%, {:.0}%", x * 100.0, y * 100.0),
         Action::Type { text } => format!("type \u{201c}{text}\u{201d}"),
         Action::Key { keys } => format!("press {keys}"),
+        Action::Launch { program, args } => {
+            let app = std::path::Path::new(program)
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            match args.last() {
+                Some(a) => format!("open {a}"),
+                None => format!("open {app}"),
+            }
+        }
         Action::Scroll { dy, .. } => format!(
             "scroll {} {}",
             if *dy > 0 { "down" } else { "up" },
@@ -213,29 +226,66 @@ fn element_list(els: &[Element], w: u32, h: u32) -> String {
     }
 }
 
-/// Ask the optional laya-browser worker (engine/laya_worker.py) for one decision.
-fn laya(page: &Value, goal: &str, history: &[Value]) -> Option<Value> {
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(3)))
-        .http_status_as_error(false)
-        .build()
-        .new_agent();
-    let mut r = agent
-        .post("http://127.0.0.1:8791/decide")
-        .header("Content-Type", "application/json")
-        .send(json!({ "page": page, "goal": goal, "history": history }).to_string())
-        .ok()?;
-    serde_json::from_str(&r.body_mut().read_to_string().ok()?).ok()
+/// True for a question or chat ("what's on my screen", "who are you") rather
+/// than an instruction, so no on-screen word match fires on it.
+pub fn is_question(text: &str) -> bool {
+    let t = text.trim().to_lowercase();
+    const Q: &[&str] = &[
+        "what",
+        "what's",
+        "whats",
+        "who",
+        "who's",
+        "why",
+        "how",
+        "when",
+        "where",
+        "which",
+        "is ",
+        "are ",
+        "can you tell",
+        "could you tell",
+        "do you",
+        "does ",
+        "tell me",
+        "explain",
+        "hello",
+        "hi ",
+        "hey",
+        "thank",
+        "good morning",
+        "good night",
+    ];
+    t.ends_with('?') || Q.iter().any(|q| t.starts_with(q)) || t == "hi"
+}
+
+/// A short text view of the screen for laya-cua (trained on <= 1,800 chars).
+fn screen_text(title: &str, els: &[Element]) -> String {
+    let mut s = format!("{title} window.");
+    for e in els.iter().take(60) {
+        if s.len() > 1700 {
+            break;
+        }
+        s.push_str(&format!(" {} \"{}\";", e.role, e.label));
+    }
+    s
 }
 
 fn perform(exec: &Executor, host: &dyn Host, a: &Action, els: &[Element]) -> Result<bool, String> {
     if let Some(reason) = input::risk(a, els) {
-        if !host.confirm(format!("{} \u{2014} {reason}. Go ahead?", describe(a, els))) {
+        let q = format!("{} \u{2014} {reason}. Go ahead?", describe(a, els));
+        speech::say(format!("Should I {}?", describe(a, els)));
+        if !host.confirm(q) {
             host.event(Event::Log("note", "Cancelled by you.".into()));
             return Ok(false);
         }
     }
     exec.run(a, els).map(|_| true)
+}
+
+fn finish(host: &dyn Host, kind: &'static str, spoken: &str, log: String) {
+    host.event(Event::Log(kind, log));
+    speech::say(spoken);
 }
 
 pub fn run(
@@ -258,8 +308,38 @@ pub fn run(
         ));
         return Ok(());
     }
+    if let Some(a) = launch::parse(goal) {
+        if perform(exec, host, &a, &[])? {
+            finish(
+                host,
+                "done",
+                "On it.",
+                format!(
+                    "{} \u{b7} instant, {} ms",
+                    describe(&a, &[]),
+                    t0.elapsed().as_millis()
+                ),
+            );
+        }
+        return Ok(());
+    }
+    let question = is_question(goal);
+    let mind = Brain::mind_installed();
+    // laya loads in ~10 s; never make a command wait for it. Start it now and
+    // use it from the next command on.
+    let laya_live = use_laya && !question && laya::installed() && {
+        if !laya::running() {
+            std::thread::spawn(|| {
+                let _ = laya::ensure();
+            });
+            false
+        } else {
+            true
+        }
+    };
     let epoch = platform::stop_epoch();
     let (mut history, mut laya_hist) = (vec![], vec![]);
+    let mut look: Option<String> = None;
     for _step in 0..8 {
         if host.cancelled() || platform::stop_epoch() != epoch {
             return Err("stopped".into());
@@ -280,7 +360,7 @@ pub fn run(
         let title = platform::target_title();
         let mut action = None;
         let mut how = String::new();
-        if history.is_empty() {
+        if history.is_empty() && !question {
             if let Some(id) = lexical(goal, &tree.elements) {
                 let a = Action::ClickElement { id };
                 if perform(exec, host, &a, &tree.elements)? {
@@ -296,9 +376,34 @@ pub fn run(
                 return Ok(());
             }
         }
-        if use_laya {
+        // laya-cua: what kind of step comes next, and are we done already?
+        let mut hint = "none".to_string();
+        let route = if laya_live {
+            laya::route(goal, &screen_text(&title, &tree.elements), &history)
+        } else {
+            None
+        };
+        if let Some(r) = &route {
+            hint = format!("{} (task done {:.0}%)", r.action_type, r.task_done * 100.0);
+            if !history.is_empty() && (r.task_done > 0.85 || r.action_type == "done") {
+                finish(
+                    host,
+                    "done",
+                    "Done.",
+                    format!(
+                        "\u{2713} laya-cua: task looks done \u{b7} {} ms",
+                        r.ms as u64
+                    ),
+                );
+                return Ok(());
+            }
+        }
+        let wants_click = route
+            .as_ref()
+            .is_none_or(|r| matches!(r.action_type.as_str(), "click" | "type"));
+        if laya_live && wants_click && look.is_none() {
             let page = observe::laya_page(&title, &tree);
-            if let Some(d) = laya(&page, goal, &laya_hist) {
+            if let Some(d) = laya::decide(&page, goal, &laya_hist) {
                 let conf = d["confidence"].as_f64().unwrap_or(0.0);
                 let label = d["action"]["label"].as_str().unwrap_or_default();
                 let id = d["action"]["node"].as_u64().map(|n| n as usize);
@@ -309,7 +414,7 @@ pub fn run(
                 {
                     action = Some(Action::ClickElement { id: id.unwrap() });
                     how = format!(
-                        "laya {} ms \u{b7} {:.0}%",
+                        "laya-browser {} ms \u{b7} {:.0}%",
                         d["latency_ms"].as_f64().unwrap_or(0.0) as u64,
                         conf * 100.0
                     );
@@ -317,19 +422,59 @@ pub fn run(
                 laya_hist.push(json!({ "action": label, "kind": d["action"]["kind"], "text": Value::Null, "page_changed": true }));
             }
         }
+        let list = element_list(&tree.elements, frame.width, frame.height);
+        // LFM3-1.7B, the brain: answer, open something, or act on the element list.
+        if action.is_none() && mind && look.is_none() {
+            match brain.think(goal, &title, &list, &hint, &history) {
+                Ok((call, t)) => {
+                    host.event(Event::Model(t.clone()));
+                    let s = |k: &str| call.args[k].as_str().unwrap_or_default().to_string();
+                    match call.name.as_str() {
+                        "answer" => {
+                            let text = s("text");
+                            finish(host, "says", &text, text.clone());
+                            return Ok(());
+                        }
+                        "done" => {
+                            let text = s("summary");
+                            let text = if text.is_empty() {
+                                "Done.".into()
+                            } else {
+                                text
+                            };
+                            finish(host, "done", &text, format!("\u{2713} {text}"));
+                            return Ok(());
+                        }
+                        "look" => look = Some(s("what")),
+                        name => {
+                            action = launch::tool(name, &call.args)
+                                .or_else(|| to_action(name, &call.args));
+                            how = format!("LFM3-1.7B {} ms", t.total_ms as u64);
+                            if action.is_none() {
+                                look = Some(goal.to_string());
+                            }
+                        }
+                    }
+                }
+                Err(e) => host.event(Event::Log(
+                    "note",
+                    format!("LFM3-1.7B: {e}; using LFM3-Omni"),
+                )),
+            }
+        }
+        // LFM3-Omni, the eyes: reads the screenshot itself.
         if action.is_none() {
-            let list = element_list(&tree.elements, frame.width, frame.height);
-            let (call, t) = brain.plan(goal, &frame.jpeg, &title, &list, &history)?;
-            how = format!("LFM3 {} ms", t.total_ms as u64);
+            let g = match &look {
+                Some(w) if w != goal => format!("{goal} (look for: {w})"),
+                _ => goal.to_string(),
+            };
+            let (call, t) = brain.plan(&g, &frame.jpeg, &title, &list, &history)?;
+            how = format!("LFM3-Omni {} ms", t.total_ms as u64);
             host.event(Event::Model(t));
+            look = None;
             if call.name == "done" {
-                host.event(Event::Log(
-                    "done",
-                    format!(
-                        "\u{2713} {}",
-                        call.args["summary"].as_str().unwrap_or("done")
-                    ),
-                ));
+                let text = call.args["summary"].as_str().unwrap_or("done").to_string();
+                finish(host, "done", &text, format!("\u{2713} {text}"));
                 return Ok(());
             }
             action = to_action(&call.name, &call.args);
@@ -357,8 +502,13 @@ pub fn run(
             },
             format!("{what} \u{b7} {how}"),
         ));
+        let opened = matches!(a, Action::Launch { .. });
         history.push(what);
-        std::thread::sleep(Duration::from_millis(600));
+        if opened && history.len() == 1 && goal.split_whitespace().count() <= 4 {
+            speech::say("On it.");
+            return Ok(()); // "open youtube": nothing left to do
+        }
+        std::thread::sleep(Duration::from_millis(if opened { 1500 } else { 600 }));
     }
     Ok(())
 }
@@ -406,6 +556,13 @@ mod tests {
             None
         );
         assert_eq!(lexical("Find the weather", &els), None);
+    }
+
+    #[test]
+    fn questions() {
+        assert!(is_question("What is the capital of France?"));
+        assert!(is_question("how are you"));
+        assert!(!is_question("Open the Rust playground"));
     }
 
     #[test]

@@ -9,7 +9,7 @@ use std::process::Command;
 const LLAMA: &str = "https://github.com/ggml-org/llama.cpp/releases/download/b13465";
 const HF: &str = "https://huggingface.co";
 
-fn download(url: &str, to: &Path) -> Result<(), String> {
+pub fn download(url: &str, to: &Path) -> Result<(), String> {
     if to.exists() {
         println!("  have {}", to.file_name().unwrap().to_string_lossy());
         return Ok(());
@@ -53,7 +53,7 @@ fn download(url: &str, to: &Path) -> Result<(), String> {
 }
 
 /// Windows 10+ ships bsdtar, which reads zip (and .nupkg) archives.
-fn unzip(archive: &Path, dir: &Path, only: &[&str]) -> Result<(), String> {
+pub fn unzip(archive: &Path, dir: &Path, only: &[&str]) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let mut c = Command::new("tar");
     c.arg("-xf").arg(archive).arg("-C").arg(dir);
@@ -68,7 +68,7 @@ fn unzip(archive: &Path, dir: &Path, only: &[&str]) -> Result<(), String> {
     }
 }
 
-fn has_nvidia() -> bool {
+pub fn has_nvidia() -> bool {
     Command::new("nvidia-smi")
         .arg("-L")
         .output()
@@ -88,7 +88,7 @@ pub fn run() -> Result<(), String> {
     }
     println!("HandDive setup -> {}", d.display());
 
-    println!("1/4 hand tracking models (MediaPipe, opencv_zoo ONNX, 8 MB)");
+    println!("1/6 hand tracking models (MediaPipe, opencv_zoo ONNX, 8 MB)");
     download(
         &format!(
             "{HF}/opencv/palm_detection_mediapipe/resolve/main/palm_detection_mediapipe_2023feb.onnx"
@@ -102,7 +102,7 @@ pub fn run() -> Result<(), String> {
         &models.join("handpose_estimation_mediapipe_2023feb.onnx"),
     )?;
 
-    println!("2/4 ONNX Runtime 1.24.4 + DirectML 1.15.4 (NuGet, 36 MB)");
+    println!("2/6 ONNX Runtime 1.24.4 + DirectML 1.15.4 (NuGet, 36 MB)");
     if !ort.join("onnxruntime.dll").exists() {
         download(
             "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/1.24.4/microsoft.ml.onnxruntime.directml.1.24.4.nupkg",
@@ -136,7 +136,7 @@ pub fn run() -> Result<(), String> {
 
     let gpu = has_nvidia();
     println!(
-        "3/4 llama.cpp b13465 ({})",
+        "3/6 llama.cpp b13465 ({})",
         if gpu {
             "CUDA 12.4, ~750 MB"
         } else {
@@ -158,7 +158,7 @@ pub fn run() -> Result<(), String> {
         }
     }
 
-    println!("4/4 LFM3-Omni-2B GGUF Q4_K_M + mmproj Q8_0 (1.6 GB)");
+    println!("4/6 LFM3-Omni-2B GGUF Q4_K_M + mmproj Q8_0 (1.6 GB)");
     download(
         &format!("{HF}/LiquidAI/LFM3-Omni-2B-GGUF/resolve/main/LFM3-Omni-2B-Q4_K_M.gguf"),
         &models.join("LFM3-Omni-2B-Q4_K_M.gguf"),
@@ -168,7 +168,26 @@ pub fn run() -> Result<(), String> {
         &models.join("mmproj-LFM3-Omni-2B-Q8_0.gguf"),
     )?;
 
+    println!("5/6 LFM3-1.7B GGUF Q4_K_M, the text brain (1.1 GB)");
+    download(
+        &format!(
+            "{HF}/LiquidAI/LFM3-1.7B-GGUF/resolve/main/{}",
+            crate::brain::MIND_GGUF
+        ),
+        &models.join(crate::brain::MIND_GGUF),
+    )?;
+
     let _ = std::fs::remove_dir_all(&tmp);
+    if std::env::args().any(|a| a == "--no-laya") {
+        println!("6/6 laya System 1 skipped (--no-laya); the app sets it up when you turn it on");
+    } else {
+        println!("6/6 laya System 1: private Python + PyTorch + laya-browser + laya-cua (~4 GB)");
+        if let Err(e) = crate::laya::install(&|line| println!("  {line}")) {
+            println!(
+                "  laya setup failed ({e}); HandDive works without it and retries from the app"
+            );
+        }
+    }
     println!("Done. Run `handdive` to start.");
     Ok(())
 }

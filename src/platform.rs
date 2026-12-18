@@ -125,6 +125,16 @@ pub fn focus_window(h: isize) -> bool {
     imp::focus(h)
 }
 
+/// See-through window: `alpha` 255 = solid, lower shows what is behind it.
+pub fn set_opacity(h: isize, alpha: u8) {
+    imp::set_opacity(h, alpha)
+}
+
+/// Keep a window above the others (without moving it).
+pub fn set_topmost(h: isize, on: bool) {
+    imp::set_topmost(h, on)
+}
+
 /// Working set of another process (e.g. the llama.cpp sidecar), in MB.
 pub fn process_memory_mb(pid: u32) -> Option<f64> {
     imp::process_memory(pid).map(|b| b as f64 / 1048576.0)
@@ -300,6 +310,39 @@ mod imp {
         }
     }
 
+    pub fn set_opacity(h: isize, alpha: u8) {
+        use windows::Win32::Foundation::COLORREF;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetWindowLongPtrW, LWA_ALPHA, SetLayeredWindowAttributes,
+            SetWindowLongPtrW, WS_EX_LAYERED,
+        };
+        unsafe {
+            let w = hwnd(h);
+            let ex = GetWindowLongPtrW(w, GWL_EXSTYLE);
+            if ex & WS_EX_LAYERED.0 as isize == 0 {
+                SetWindowLongPtrW(w, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
+            }
+            let _ = SetLayeredWindowAttributes(w, COLORREF(0), alpha, LWA_ALPHA);
+        }
+    }
+
+    pub fn set_topmost(h: isize, on: bool) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+        };
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd(h),
+                Some(if on { HWND_TOPMOST } else { HWND_NOTOPMOST }),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
     pub fn process_memory(pid: u32) -> Option<u64> {
         use windows::Win32::Foundation::CloseHandle;
         use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
@@ -339,4 +382,6 @@ mod imp {
         None
     }
     pub fn place_window(_: isize, _: i32, _: i32, _: i32, _: i32, _: bool) {}
+    pub fn set_opacity(_: isize, _: u8) {}
+    pub fn set_topmost(_: isize, _: bool) {}
 }

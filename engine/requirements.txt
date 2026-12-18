@@ -1,5 +1,6 @@
-# laya-browser System 1 worker. Install a CUDA build of torch first, e.g.:
-#   pip install torch --index-url https://download.pytorch.org/whl/cu124
+# laya System 1 worker (laya-browser + laya-cua). HandDive installs these
+# itself into %LOCALAPPDATA%\HandDive\py with uv, after a CUDA build of torch
+# (download.pytorch.org/whl/cu126). You do not need to pip install anything.
 torch>=2.4
 transformers>=4.48
 huggingface_hub>=0.26

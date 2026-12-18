@@ -24,7 +24,7 @@ xcap = "0.10.1"
 
 [target."cfg(windows)".dependencies]
 uiautomation = { version = "0.26", default-features = false, features = ["input"] }
-windows = { version = "0.101", features = ["Foundation", "Graphics_Imaging", "Media_Ocr", "Storage_Streams", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_System_LibraryLoader", "Win32_System_Console", "Win32_System_JobObjects", "Win32_Security"] }
+windows = { version = "0.101", features = ["Foundation", "Graphics_Imaging", "Media_Ocr", "Storage_Streams", "Win32_Foundation", "Win32_Media_Speech", "Win32_System_Com", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_System_LibraryLoader", "Win32_System_Console", "Win32_System_JobObjects", "Win32_Security"] }
 
 [profile.release]
 opt-level = "s"

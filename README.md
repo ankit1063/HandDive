@@ -6,15 +6,24 @@
 
 **Point. Pinch. Speak. Your computer does it, and nothing leaves your machine.**
 
-A native Rust desktop app that lets you drive Windows with easy hand gestures from your webcam and
-with your voice. Hand tracking runs in **3 ms a frame**; speech and screenshots go to
-[LFM3-Omni-2B](https://huggingface.co/LiquidAI/LFM3-Omni-2B) on your **NVIDIA GPU (CUDA)**, which hears a
-command in **0.22 s** and picks the next click from a screenshot in **0.35 s**. The UI is
-[rune](https://github.com/anomalyco/rune).
+A native Rust desktop app that lets you drive Windows with easy hand gestures from your webcam, finger
+snaps and your voice, and that **talks back**. Hand tracking runs in **3 ms a frame**. Everything that needs
+understanding runs on your **NVIDIA GPU (CUDA)**:
+
+- [LFM3-Omni-2B](https://huggingface.co/LiquidAI/LFM3-Omni-2B) is the **ears and eyes**: it hears a command in
+  **0.22 s** and reads screenshots.
+- [LFM3-1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B) is the **brain**: it answers questions out loud and
+  plans the next step from what is on screen in **~0.35 s**.
+- [laya-cua](https://huggingface.co/sodan/laya-cua) and [laya-browser](https://huggingface.co/cklxx/laya-browser)
+  are the **reflexes**: tiny models that say what kind of step comes next, whether the task is done, and
+  which element to click.
+
+An animated avatar shows what it is doing, and the window is see-through and stays on top, so you can watch
+it work on the apps behind it. The UI is [rune](https://github.com/anomalyco/rune).
 
 ![Rust](https://img.shields.io/badge/Rust-native-orange?logo=rust)
 ![UI](https://img.shields.io/badge/UI-rune-22e4ff)
-![CUDA](https://img.shields.io/badge/LFM3--Omni-CUDA-76b900?logo=nvidia)
+![CUDA](https://img.shields.io/badge/LFM3%20%2B%20laya-CUDA-76b900?logo=nvidia)
 ![Cloud](https://img.shields.io/badge/cloud%20calls-0-3ee58f)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
@@ -63,7 +72,8 @@ Spoken commands go to a local omni model that hears audio directly and sees the 
 |---|---|---|---|
 | Input | voice + text | voice + text | **hand gestures** + voice + text |
 | Speech | Whisper STT or Gemini Live | whisper.cpp or cloud realtime | **LFM3-Omni hears the audio itself** (no separate STT) |
-| Planner | cloud or local LLM / VLM | cloud or local LLM / VLM | **exact on-screen match → laya-browser (optional) → LFM3-Omni on CUDA** |
+| Planner | cloud or local LLM / VLM | cloud or local LLM / VLM | **exact on-screen match → laya-cua + laya-browser → LFM3-1.7B → LFM3-Omni, all on CUDA** |
+| Talks back | yes | yes | **yes, Windows' built-in voice (no download, no GPU)** |
 | Reads the screen as | screenshots | screenshots | screenshot **+ UI Automation tree + on-device OCR** (click `#12 Search`, not pixels) |
 | App | Rust CLI / MCP | Swift + Python | **one Rust desktop app (rune UI)** |
 | Needs an API key | optional | optional | **never** |
@@ -74,14 +84,16 @@ Spoken commands go to a local omni model that hears audio directly and sees the 
 flowchart LR
   CAM[Webcam 640×360] -->|latest frame only| HANDS["hands thread<br/>palm + landmark ONNX<br/>3 ms/frame"]
   HANDS --> FSM["gesture engine<br/>One-Euro filter, pinch debounce"]
-  FSM -->|move / click / drag / scroll| GATE{"safety gate<br/>Esc Esc · 👍 confirm"}
+  FSM -->|move / click / double click / drag / scroll| GATE{"safety gate<br/>Esc Esc · 👍 confirm"}
+  SNAP["snap listener<br/>🫰 + gesture combos"] --> GATE
   FSM -->|fist| MIC["audio thread<br/>push-to-talk"]
-  MIC -->|16 kHz wav| LFM["LFM3-Omni-2B<br/>llama.cpp · CUDA<br/>starts on demand, unloads when idle"]
-  LFM -->|transcript| AGENT["agent thread"]
-  OBS["screen capture · UI Automation · Windows OCR"] --> AGENT
-  AGENT -->|"1. instant commands<br/>2. on-screen word match<br/>3. laya-browser (opt.)<br/>4. screenshot → LFM3 tool call"| GATE
-  GATE --> EXEC[mouse + keyboard]
-  UI["rune window<br/>(Intel iGPU)"] -.-> HANDS & AGENT
+  MIC -->|16 kHz wav| EARS["LFM3-Omni-2B · ears + eyes<br/>llama.cpp · CUDA"]
+  EARS -->|transcript| AGENT["agent thread"]
+  OBS["screenshot → UI Automation tree + Windows OCR"] --> AGENT
+  AGENT -->|"1. instant keys / open app or site<br/>2. on-screen word match<br/>3. laya-cua: kind of step, done?<br/>4. laya-browser: which element<br/>5. LFM3-1.7B: answer or plan<br/>6. LFM3-Omni: read the screenshot"| GATE
+  AGENT -->|answers, results| TTS["voice reply<br/>Windows SAPI"]
+  GATE --> EXEC[mouse + keyboard + app launcher]
+  UI["rune window<br/>avatar · see-through · on top"] -.-> HANDS & AGENT
 ```
 
 **Built to stay light.** Each stage is its own thread and none of them queue:
@@ -89,8 +101,9 @@ flowchart LR
 - The camera writes into a single-slot mailbox. If tracking ever falls behind, old frames are dropped instead of piling up.
 - While no hand is visible, the palm detector runs on every third frame. Once a hand is found, each frame is a single 224×224 landmark pass, as in MediaPipe.
 - ONNX Runtime threads sleep between frames instead of spinning. The models load when you press **Start** and are freed 5 s after you press **Stop**.
-- LFM3-Omni runs in a `llama-server` sidecar. Making a fist starts it, so the 1.4 s load overlaps with you talking. It stops after 8 idle minutes and gives back all 2.4 GB of VRAM.
-- The sidecar lives in a kill-on-close job object, so it can never outlive HandDive.
+- LFM3-Omni and LFM3-1.7B each run in their own `llama-server` sidecar. Making a fist starts both, so loading overlaps with you talking. Each stops after 8 idle minutes and gives its VRAM back.
+- The laya worker (laya-browser + laya-cua, one Python process on CUDA) works the same way: started on first use, stopped when idle, offline at runtime.
+- Every sidecar lives in a kill-on-close job object, so none can outlive HandDive.
 - A **GPU semaphore** lets one model job run at a time. While it runs, hand tracking drops to half rate so the two never fight over the card.
 - rune draws the window on the integrated GPU, leaving the RTX for inference.
 
@@ -99,7 +112,8 @@ flowchart LR
 | Gesture | Does |
 |---|---|
 | 🖐 open hand inside the frame | moves the cursor (palm centre, so it stays put while you pinch) |
-| 🤏 thumb + index pinch | click · hold ~0.4 s to drag |
+| 🤏 thumb + index pinch | click · **hold ~0.4 s to drag**, open to drop |
+| 💍 thumb + ring pinch | **double click** |
 | 🤌 thumb + middle pinch | right click |
 | ✌️ two fingers up, move up/down | scroll |
 | ✊ fist (hold) | push to talk, open your hand to send |
@@ -107,15 +121,37 @@ flowchart LR
 | 🤘 | pause or resume gesture control |
 | Esc Esc | stop everything, from any app |
 
+**Snap combos** (🫰 a finger snap, "chutki"; the **Snap** switch, on while the camera is on):
+
+| Show, then snap | Does |
+|---|---|
+| 🫰 snap | open **This PC** (My Computer) |
+| ✌️ then 🫰 | open Google Chrome |
+| 👍 then 🫰 | new Chrome tab |
+| ☝️ then 🫰 | show the desktop |
+| 🤘 then 🫰 | screenshot (Snipping Tool) |
+| 🫰🫰 double snap | listen for 4 s, hands free, then run what you said |
+
+**Reach.** The cursor now covers the whole screen with a smaller hand movement, and a hand anywhere in
+the camera frame steers (clamped at the edges). The **Reach** switch cycles Normal, Wide (default) and Max.
+
 Short spoken commands never touch a model ("scroll down", "new tab", "go back", "press ctrl t",
-"type hello"). Risky steps (closing windows, deleting, paying, sending, `win+…` chords) wait for a 👍.
+"type hello"), and neither does opening things:
+
+- "open chrome", "open a new chrome window", "open incognito", "open edge"
+- "open my computer" / "this pc", "open downloads", "open settings", "open wifi settings", "open notepad"
+- "open youtube", "open gmail", "go to github.com", "open hugging face"
+- "search for rust tutorials", "search youtube for lofi", "play lofi on youtube", "search amazon for a mouse"
+
+Questions ("what is on my screen?", "what's the capital of France?") are answered out loud by LFM3-1.7B.
+Risky steps (closing windows, deleting, paying, sending, `win+…` chords) wait for a 👍.
 
 ## Quick start (Windows 10/11)
 
 ```powershell
 git clone https://github.com/ankit1063/HandDive; cd HandDive
 cargo build --release                 # Rust 1.85+ and the MSVC build tools
-.\target\release\handdive.exe setup   # downloads runtimes + models once (~2.4 GB with CUDA, ~1.7 GB without)
+.\target\release\handdive.exe setup   # downloads everything once (~3.5 GB models + ~4 GB for laya with CUDA)
 .\target\release\handdive.exe         # opens the window
 ```
 
@@ -123,19 +159,23 @@ Press **Start** and put your hand in front of the camera. Other commands:
 
 - `handdive --camera`: start the camera with the window.
 - `handdive --dry-run`: log actions instead of performing them.
+- `handdive ask "what is the capital of France?"`: one command or question from the terminal.
+- `handdive say "hello"`: test the voice reply.
 - `handdive bench`: measure this machine.
 - `handdive hands-test --image hand.jpg --out check`: draw the 21 landmarks on a photo.
 - `handdive doctor`: show what HandDive can see.
 
 Without an NVIDIA GPU, `setup` fetches the CPU build of llama.cpp instead. It is slower, but it works the same.
 
-Optional System 1, [laya-browser](https://huggingface.co/cklxx/laya-browser), needs Python and CUDA PyTorch and about 1.6 GB of RAM:
+**laya sets itself up.** You do not install Python or run pip. On an NVIDIA machine HandDive fetches
+[uv](https://github.com/astral-sh/uv), which brings a private Python 3.12, installs CUDA PyTorch and the laya
+packages into `%LOCALAPPDATA%\HandDive\py`, and pre-downloads laya-browser and laya-cua. `setup` does this as
+its last step, and the app does it in the background on first launch if it is missing (watch the log, or
+click the **laya** pill to retry). Nothing touches your own Python install. Skip it with `setup --no-laya`.
 
-```powershell
-pip install torch --index-url https://download.pytorch.org/whl/cu124
-pip install -r engine/requirements.txt
-python engine/laya_worker.py          # then click the "laya" pill in HandDive
-```
+The window: **↻ Refresh** stops what is running, clears the log, restarts the camera and re-checks the models.
+**Glass** cycles how see-through the window is, **On top** keeps it above other windows, **Voice replies**
+mutes the spoken answers.
 
 ## Benchmarks (this laptop, real runs)
 
@@ -149,6 +189,9 @@ i7-14700HX · RTX 4070 Laptop GPU 8 GB · 32 GB RAM · Windows 11 · 1920×1080 
 | LFM3-Omni ready from cold (CUDA) | **1.42 s** |
 | Speech → text, 3.5 s clip | **217 ms**, word for word |
 | Screenshot + 36 elements → next action | **352 ms** (1,386 prompt tokens) |
+| LFM3-1.7B: question → spoken answer (warm) | **464 ms** (1,767 prompt tokens, 129 tok/s) |
+| LFM3-1.7B: element list → next action (warm) | **337 ms** |
+| LFM3-1.7B ready from cold (CUDA) | ~3.5 s |
 | Decode | 174 tok/s |
 | “Open the Rust playground” → click (on-screen match) | **143 ms** |
 | VRAM while LFM3-Omni is loaded → after idle | 2.4 GB → **0** |
@@ -161,9 +204,11 @@ i7-14700HX · RTX 4070 Laptop GPU 8 GB · 32 GB RAM · Windows 11 · 1920×1080 
 | Piece | Size |
 |---|---|
 | `handdive.exe` (release, stripped, lean rune features) | **18 MB** |
-| Rust source | ~4,800 lines in 13 files |
+| Rust source | ~6,900 lines in 18 files |
 | Hand models (MediaPipe via opencv_zoo) | 8 MB |
 | LFM3-Omni Q4_K_M + mmproj Q8_0 | 1.6 GB, loaded only while you use your voice |
+| LFM3-1.7B Q4_K_M | 1.1 GB, loaded only while you use your voice |
+| laya env (Python, CUDA PyTorch) + laya-browser + laya-cua | ~4 GB on disk, in `%LOCALAPPDATA%\HandDive\py` |
 | ONNX Runtime + DirectML / llama.cpp CUDA | 36 MB / 750 MB, in `%LOCALAPPDATA%\HandDive` |
 
 ## Privacy and safety
@@ -179,11 +224,16 @@ src/app.rs       rune window + thread pipeline (camera, hands, audio, agent, rea
 src/hands.rs     palm detector + landmark model, ROI tracking, rotation-aware crops
 src/gestures.rs  pose classifier, One-Euro filter, pinch/drag/scroll/talk state machine
 src/brain.rs     llama.cpp sidecar, GPU semaphore, speech-to-text and tool-calling planner
-src/agent.rs     instant commands → on-screen match → laya → LFM3-Omni loop
+src/agent.rs     instant / open → on-screen match → laya-cua → laya-browser → LFM3-1.7B → LFM3-Omni
+src/launch.rs    open apps, folders, sites and searches without a model (no shell involved)
+src/laya.rs      installs the laya Python env with uv and runs the worker as a sidecar
+src/speech.rs    spoken replies (Windows SAPI)
+src/snap.rs      finger-snap detector
+src/avatar.rs    the animated face
 src/observe.rs   screen capture, UI Automation tree, Windows OCR
 src/input.rs     mouse/keyboard executor + safety gate
 src/camera.rs, voice.rs, platform.rs, setup.rs, bench.rs
-engine/          optional laya-browser worker (Python)
+engine/          laya worker (laya-browser + laya-cua, Python; embedded in the exe)
 extras/          the original neon slicing game HandDive grew out of
 ```
 
@@ -191,6 +241,10 @@ extras/          the original neon slicing game HandDive grew out of
 
 - Windows first: the UI Automation tree, OCR, kill switch and DirectML are Windows APIs.
 - Primary display only.
+- laya-cua only predicts the kind of the next step and whether the task looks done. It does not read
+  pixels or pick coordinates, and its card reports ~81 % action-type accuracy on its own test set, so
+  HandDive uses it as a hint and a stop check, never on its own.
+- The snap detector listens for a sharp, short click. Loud claps or a pen tap can trigger it; turn **Snap** off if they do.
 - LFM3-Omni is a 2B general model, not a computer-use specialist. It is quick but sometimes picks a weak step, so HandDive tries exact matches first and stops if the model repeats itself.
 - The gestures were tuned with a scripted hand and a short live check. Thresholds (`PINCH_ON`, `ZONE`) live at the top of `src/gestures.rs`.
 
@@ -208,10 +262,11 @@ Stars, issues and pull requests help too.
 
 HandDive is MIT. It downloads, but does not bundle:
 
-- LFM3-Omni-2B GGUF weights (LFM Open License v1.0).
+- LFM3-Omni-2B and LFM3-1.7B GGUF weights (LFM Open License v1.0).
 - [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT).
 - MediaPipe hand models via [opencv_zoo](https://huggingface.co/opencv) (Apache-2.0).
 - ONNX Runtime and DirectML (MIT).
-- [laya-browser](https://huggingface.co/cklxx/laya-browser) (Apache-2.0).
+- [laya-browser](https://huggingface.co/cklxx/laya-browser) and [laya-cua](https://huggingface.co/sodan/laya-cua) (Apache-2.0).
+- [uv](https://github.com/astral-sh/uv) (MIT / Apache-2.0) and PyTorch (BSD-3).
 
 UI by [rune](https://github.com/anomalyco/rune) (MIT). Inspired by DeskDive and freefall.
