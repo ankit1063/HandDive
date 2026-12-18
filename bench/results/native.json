@@ -1,0 +1,207 @@
+{
+  "binary_bytes": 25994240,
+  "capture": {
+    "max_ms": 24.466,
+    "mean_ms": 21.172,
+    "min_ms": 17.832,
+    "n": 60,
+    "p50_ms": 21.592,
+    "p95_ms": 23.593
+  },
+  "display": {
+    "height": 1080,
+    "width": 1920
+  },
+  "encode_1280w_jpeg": {
+    "max_ms": 26.325,
+    "mean_ms": 23.697,
+    "min_ms": 23.022,
+    "n": 60,
+    "p50_ms": 23.452,
+    "p95_ms": 24.705
+  },
+  "hands_photo_cpu": {
+    "device": "CPU",
+    "hand_found": true,
+    "landmarks": {
+      "max_ms": 3.03,
+      "mean_ms": 2.461,
+      "min_ms": 2.303,
+      "n": 100,
+      "p50_ms": 2.423,
+      "p95_ms": 2.651
+    },
+    "palm_detector": {
+      "max_ms": 8.144,
+      "mean_ms": 5.586,
+      "min_ms": 4.846,
+      "n": 100,
+      "p50_ms": 5.518,
+      "p95_ms": 6.254
+    }
+  },
+  "hands_photo_gpu": {
+    "device": "DirectML GPU",
+    "hand_found": true,
+    "landmarks": {
+      "max_ms": 1.945,
+      "mean_ms": 1.576,
+      "min_ms": 1.458,
+      "n": 100,
+      "p50_ms": 1.561,
+      "p95_ms": 1.731
+    },
+    "palm_detector": {
+      "max_ms": 2.371,
+      "mean_ms": 1.365,
+      "min_ms": 1.235,
+      "n": 100,
+      "p50_ms": 1.354,
+      "p95_ms": 1.461
+    }
+  },
+  "hands_webcam": {
+    "camera": "640x360 YUYV @1",
+    "device": "CPU",
+    "fps": 30.26261076531651,
+    "frame_to_result": {
+      "max_ms": 32.202,
+      "mean_ms": 3.206,
+      "min_ms": 0.01,
+      "n": 300,
+      "p50_ms": 0.137,
+      "p95_ms": 11.943
+    },
+    "frames": 300,
+    "frames_with_hand": 46,
+    "per_frame": {
+      "max_ms": 15.576,
+      "mean_ms": 3.039,
+      "min_ms": 0.0,
+      "n": 300,
+      "p50_ms": 0.001,
+      "p95_ms": 11.771
+    }
+  },
+  "input_move": {
+    "max_ms": 0.095,
+    "mean_ms": 0.025,
+    "min_ms": 0.018,
+    "n": 200,
+    "p50_ms": 0.022,
+    "p95_ms": 0.029
+  },
+  "iterations": 60,
+  "jpeg_bytes": 145224,
+  "lfm3": {
+    "asr": [
+      {
+        "prompt_ms": 147.029,
+        "prompt_tokens": 69,
+        "text": "Open a new tab and search for Rust tutorials.",
+        "tokens": 11,
+        "total_ms": 216.6323
+      },
+      {
+        "prompt_ms": 9.588,
+        "prompt_tokens": 4,
+        "text": "Open a new tab and search for Rust tutorials.",
+        "tokens": 11,
+        "total_ms": 70.4728
+      },
+      {
+        "prompt_ms": 8.563,
+        "prompt_tokens": 4,
+        "text": "Open a new tab and search for Rust tutorials.",
+        "tokens": 11,
+        "total_ms": 67.9495
+      }
+    ],
+    "backend": "llama.cpp b13465 CUDA 12.4, Q4_K_M + mmproj Q8_0",
+    "load_ms": 1424.8514,
+    "plan": [
+      {
+        "call": {
+          "args": {
+            "id": 22,
+            "text": "+"
+          },
+          "name": "type_into"
+        },
+        "decode_tps": 173.75013220118757,
+        "elements": 36,
+        "prompt_ms": 207.828,
+        "prompt_tokens": 1386,
+        "tokens": 24,
+        "total_ms": 352.3436
+      },
+      {
+        "call": {
+          "args": {
+            "id": 22,
+            "text": "+"
+          },
+          "name": "type_into"
+        },
+        "decode_tps": 176.32087332495172,
+        "elements": 36,
+        "prompt_ms": 12.723,
+        "prompt_tokens": 4,
+        "tokens": 24,
+        "total_ms": 155.2199
+      },
+      {
+        "call": {
+          "args": {
+            "id": 22,
+            "text": "+"
+          },
+          "name": "type_into"
+        },
+        "decode_tps": 174.34941138122636,
+        "elements": 36,
+        "prompt_ms": 10.456,
+        "prompt_tokens": 4,
+        "tokens": 24,
+        "total_ms": 154.7673
+      }
+    ],
+    "server_ram_mb": 1824.80859375,
+    "vram_mb": {
+      "after_load": 2417,
+      "after_requests": 2451,
+      "after_stop": 0,
+      "before": 0
+    }
+  },
+  "memory": {
+    "peak_working_set_mb": 360.640625,
+    "working_set_mb": 93.984375
+  },
+  "ocr": {
+    "lines": 60,
+    "timing": {
+      "max_ms": 101.112,
+      "mean_ms": 85.245,
+      "min_ms": 80.95,
+      "n": 10,
+      "p50_ms": 83.032,
+      "p95_ms": 101.112
+    }
+  },
+  "speech_clip_s": 3.55,
+  "uia_tree": {
+    "elements": 61,
+    "nodes_visited": 330,
+    "timing": {
+      "max_ms": 131.379,
+      "mean_ms": 122.541,
+      "min_ms": 114.234,
+      "n": 10,
+      "p50_ms": 123.145,
+      "p95_ms": 131.379
+    },
+    "window": "(foreground window when the bench ran)"
+  },
+  "version": "0.1.0"
+}

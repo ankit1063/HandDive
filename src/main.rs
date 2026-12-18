@@ -1,0 +1,201 @@
+//! HandDive: control your computer with hand gestures and your voice.
+//!
+//! One native Rust app (rune UI). Hand tracking runs on ONNX Runtime
+//! (DirectML GPU), speech + screen understanding run on LFM3-Omni-2B through
+//! llama.cpp on CUDA, and nothing leaves your machine.
+
+#![windows_subsystem = "windows"]
+
+mod agent;
+mod app;
+mod bench;
+mod brain;
+mod camera;
+mod gestures;
+mod hands;
+mod input;
+mod observe;
+mod platform;
+mod setup;
+mod voice;
+
+use std::sync::atomic::AtomicBool;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub static DRY_RUN: AtomicBool = AtomicBool::new(false);
+/// `--camera`: start the camera with the window.
+pub static AUTOSTART: AtomicBool = AtomicBool::new(false);
+/// `--demo <wav>`: scripted demo for the README video.
+pub static DEMO: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+const HELP: &str = "\
+HandDive - hand gestures + voice, on-device computer control
+
+USAGE:
+    handdive [COMMAND] [OPTIONS]
+
+COMMANDS:
+    run          Open the HandDive window (default)
+    setup        Download the runtimes and models (~2.4 GB with CUDA, once)
+    bench        Measure this machine (capture, OCR, hands, LFM3-Omni)
+    hands-test   Run hand tracking on an image: --image <file> [--out <prefix>]
+    doctor       Print what HandDive can see (JSON)
+    help         Show this text
+
+OPTIONS:
+    --dry-run       Log actions instead of performing them
+    --camera        Start the camera as soon as the window opens
+    --demo <wav>    Scripted demo (synthetic hand + recorded command)
+    --iters <n>     Iterations for `bench` (default 50)
+    --json <file>   Write `bench` results to a JSON file
+    --wav <file>    16 kHz speech clip for the `bench` speech test
+    --hand <file>   Photo of a hand for the `bench` tracking test
+    --no-brain      Skip the LFM3-Omni part of `bench`
+    --version       Print the version
+";
+
+fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+        .map(String::as_str)
+}
+
+/// The exe is a GUI-subsystem binary; reattach to the terminal for CLI output.
+fn attach_console() {
+    #[cfg(windows)]
+    unsafe {
+        let _ = windows::Win32::System::Console::AttachConsole(
+            windows::Win32::System::Console::ATTACH_PARENT_PROCESS,
+        );
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cmd = args
+        .first()
+        .filter(|a| !a.starts_with("--"))
+        .map(String::as_str)
+        .unwrap_or("run");
+    if cmd != "run" || args.iter().any(|a| a.starts_with("--")) {
+        attach_console();
+    }
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("handdive {VERSION}");
+        return;
+    }
+    platform::init_dpi_awareness();
+    DRY_RUN.store(
+        args.iter().any(|a| a == "--dry-run"),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    if let Some(w) = flag(&args, "--demo") {
+        let _ = DEMO.set(w.into());
+    }
+    AUTOSTART.store(
+        args.iter().any(|a| a == "--camera"),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+
+    match cmd {
+        "run" => app::run(),
+        "setup" => {
+            if let Err(e) = setup::run() {
+                eprintln!("handdive setup: {e}");
+                std::process::exit(1);
+            }
+        }
+        "bench" => bench::run(&bench::Opts {
+            iters: flag(&args, "--iters")
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(50),
+            json: flag(&args, "--json"),
+            wav: flag(&args, "--wav"),
+            hand: flag(&args, "--hand"),
+            brain: !args.iter().any(|a| a == "--no-brain"),
+        }),
+        "hands-test" => hands_test(&args),
+        "doctor" => println!(
+            "{}",
+            serde_json::to_string_pretty(&platform::doctor()).unwrap()
+        ),
+        "help" | "-h" | "--help" => print!("{HELP}"),
+        other => {
+            eprintln!("handdive: unknown command `{other}`\n");
+            eprint!("{HELP}");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// Run the hand tracker on an image file: draws landmarks into `<out>-cpu.png`
+/// / `<out>-gpu.png` and times the palm detector and landmark model.
+fn hands_test(args: &[String]) {
+    let img = image::open(flag(args, "--image").expect("--image <file>"))
+        .expect("read image")
+        .to_rgb8();
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let frame = hands::Frame {
+        rgb: img.as_raw(),
+        w,
+        h,
+    };
+    let dir = hands::data_dir().join("models");
+    for gpu in [false, true] {
+        let t0 = std::time::Instant::now();
+        let mut tr = match hands::Tracker::new(&dir, gpu) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("tracker: {e}");
+                continue;
+            }
+        };
+        let load = t0.elapsed().as_secs_f64() * 1000.0;
+        let (hand, t) = tr.step(&frame).expect("step");
+        let Some(hand) = hand else {
+            println!("{}: no hand found (palm {:.1} ms)", tr.device, t.palm_ms);
+            continue;
+        };
+        let (mut det, mut trk) = (vec![], vec![]);
+        for _ in 0..100 {
+            trk.push(tr.step(&frame).unwrap().1.landmark_ms);
+        }
+        for _ in 0..50 {
+            det.push(tr.detect_only(&frame).unwrap().1);
+        }
+        let p50 = |v: &mut Vec<f32>| {
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+        println!(
+            "{}: load {load:.0} ms | palm detect p50 {:.2} ms | landmarks p50 {:.2} ms | pose {:?}",
+            tr.device,
+            p50(&mut det),
+            p50(&mut trk),
+            gestures::classify(&hand)
+        );
+        if let Some(out) = flag(args, "--out") {
+            let mut canvas = img.clone();
+            for p in hand.iter() {
+                let (cx, cy) = ((p.x * w as f32) as i32, (p.y * h as f32) as i32);
+                for dy in -4..=4 {
+                    for dx in -4..=4 {
+                        let (x, y) = (cx + dx, cy + dy);
+                        if x >= 0
+                            && y >= 0
+                            && (x as usize) < w
+                            && (y as usize) < h
+                            && dx * dx + dy * dy <= 16
+                        {
+                            canvas.put_pixel(x as u32, y as u32, image::Rgb([20, 220, 255]));
+                        }
+                    }
+                }
+            }
+            canvas
+                .save(format!("{out}-{}.png", if gpu { "gpu" } else { "cpu" }))
+                .unwrap();
+        }
+    }
+}

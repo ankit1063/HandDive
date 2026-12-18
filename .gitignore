@@ -1,0 +1,6 @@
+/target
+__pycache__/
+*.pyc
+.venv/
+# the original prototype now lives in extras/neon-playground.html
+/index_original_wokring.html

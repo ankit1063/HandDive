@@ -1,0 +1,102 @@
+{
+  "model": "cklxx/laya-browser",
+  "torch": "2.6.0+cu124",
+  "device": "cuda",
+  "gpu": "NVIDIA GeForce RTX 4070 Laptop GPU",
+  "import_torch_s": 1.36,
+  "load_s": 5.03,
+  "pages": {
+    "page_calculator.json": {
+      "actions": 39,
+      "back_to_back": {
+        "n": 50,
+        "mean_ms": 35.58,
+        "p50_ms": 35.3,
+        "p95_ms": 37.7,
+        "min_ms": 34.6,
+        "max_ms": 38.4
+      },
+      "after_1_5s_idle": {
+        "n": 8,
+        "mean_ms": 80.62,
+        "p50_ms": 48.2,
+        "p95_ms": 192.3,
+        "min_ms": 40.0,
+        "max_ms": 192.3
+      },
+      "sample_decisions": [
+        {
+          "goal": "Press seven.",
+          "operation": "CLICK",
+          "target": "Seven",
+          "confidence": 0.577
+        },
+        {
+          "goal": "Clear the calculator.",
+          "operation": "CLICK",
+          "target": "Clear",
+          "confidence": 0.752
+        },
+        {
+          "goal": "Show the history.",
+          "operation": "CLICK",
+          "target": "Open history flyout",
+          "confidence": 0.79
+        },
+        {
+          "goal": "Open a new browser tab.",
+          "operation": "CLICK",
+          "target": "Open Navigation",
+          "confidence": 0.814
+        }
+      ]
+    },
+    "page_edge.json": {
+      "actions": 29,
+      "back_to_back": {
+        "n": 50,
+        "mean_ms": 53.11,
+        "p50_ms": 51.7,
+        "p95_ms": 60.9,
+        "min_ms": 51.0,
+        "max_ms": 66.7
+      },
+      "after_1_5s_idle": {
+        "n": 8,
+        "mean_ms": 111.11,
+        "p50_ms": 94.5,
+        "p95_ms": 274.5,
+        "min_ms": 54.7,
+        "max_ms": 274.5
+      },
+      "sample_decisions": [
+        {
+          "goal": "Open the Rust Playground.",
+          "operation": "CLICK",
+          "target": "Playground",
+          "confidence": 0.777
+        },
+        {
+          "goal": "Go to the install page.",
+          "operation": "CLICK",
+          "target": "Install",
+          "confidence": 0.792
+        },
+        {
+          "goal": "Read the Rust blog.",
+          "operation": "CLICK",
+          "target": "Blog",
+          "confidence": 0.062
+        },
+        {
+          "goal": "Turn on the calculator history.",
+          "operation": "CLICK",
+          "target": "New Tab",
+          "confidence": 0.071
+        }
+      ]
+    }
+  },
+  "gpu_peak_allocated_mb": 1560.2,
+  "process_rss_mb": 1597.0
+}

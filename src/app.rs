@@ -1,0 +1,1083 @@
+//! The HandDive window (rune UI) and the thread pipeline behind it.
+//!
+//! Threads, all bounded and frame-dropping:
+//!   camera  -> single-slot mailbox (never queues)
+//!   hands   -> palm/landmark ONNX + gesture FSM -> executor (cursor, clicks)
+//!   audio   -> push-to-talk recording, released when you open your fist
+//!   agent   -> one command at a time: instant / laya / LFM3-Omni on CUDA
+//!   reaper  -> stops the LFM3-Omni sidecar after idle minutes
+//! The UI thread only renders; workers post events and wake it.
+
+use crate::agent::{self, Event};
+use crate::brain::{Brain, GPU};
+use crate::camera::{self, Mailbox};
+use crate::gestures::{Engine, Hand, Intent, Pose};
+use crate::hands::{self, Tracker};
+use crate::input::{Action, Executor, MouseButton};
+use crate::{platform, voice};
+use crossbeam_channel::{Receiver, Sender, bounded};
+use rune::tok::{self, type_};
+use rune::{
+    AppSpec, Color, Cx, El, Pixels, TextEdit, TextStyle, Tx, Waker, col, el, row, text, text_input,
+};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const PREVIEW: (usize, usize) = (320, 240);
+
+#[derive(Default, Clone)]
+struct Metrics {
+    hands_ms: f32,
+    fps: f32,
+    device: String,
+    ttft: String,
+    decode: String,
+    brain: String,
+}
+
+enum Msg {
+    Log(&'static str, String),
+    Confirm(String),
+    ConfirmDone,
+    Listening(bool),
+    Gesture(String),
+}
+
+struct Shared {
+    exec: Executor,
+    brain: Brain,
+    mail: Arc<Mailbox>,
+    cam_run: Arc<AtomicBool>,
+    cam_stats: Arc<Mutex<Option<camera::CameraStats>>>,
+    preview: Pixels,
+    live: AtomicBool,
+    laya: AtomicBool,
+    cancel: AtomicBool,
+    inbox: Mutex<Vec<Msg>>,
+    metrics: Mutex<Metrics>,
+    waker: OnceLock<Waker>,
+    jobs: Sender<String>,
+    jobs_rx: Receiver<String>,
+    talk: Sender<bool>,
+    talk_rx: Receiver<bool>,
+    confirm: Mutex<Option<Sender<bool>>>,
+    frames_seen: AtomicU32,
+    busy: AtomicBool,
+}
+
+fn shared() -> &'static Shared {
+    static S: OnceLock<Shared> = OnceLock::new();
+    S.get_or_init(|| {
+        let (jobs, jobs_rx) = bounded(4);
+        let (talk, talk_rx) = bounded(8);
+        Shared {
+            exec: Executor::new(crate::DRY_RUN.load(Ordering::Relaxed)),
+            brain: Brain::new(),
+            mail: Arc::new(Mailbox::default()),
+            cam_run: Arc::new(AtomicBool::new(false)),
+            cam_stats: Arc::new(Mutex::new(None)),
+            preview: Pixels::from_rgba(
+                PREVIEW.0 as u32,
+                PREVIEW.1 as u32,
+                vec![12; PREVIEW.0 * PREVIEW.1 * 4],
+            ),
+            live: AtomicBool::new(true),
+            laya: AtomicBool::new(false),
+            cancel: AtomicBool::new(false),
+            inbox: Mutex::new(vec![]),
+            metrics: Mutex::new(Metrics::default()),
+            waker: OnceLock::new(),
+            jobs,
+            jobs_rx,
+            talk,
+            talk_rx,
+            confirm: Mutex::new(None),
+            frames_seen: AtomicU32::new(0),
+            busy: AtomicBool::new(false),
+        }
+    })
+}
+
+fn post(m: Msg) {
+    let s = shared();
+    s.inbox.lock().unwrap().push(m);
+    if let Some(w) = s.waker.get() {
+        w();
+    }
+}
+
+fn log(kind: &'static str, text: impl Into<String>) {
+    post(Msg::Log(kind, text.into()));
+}
+
+// ---------------------------------------------------------------- workers
+
+struct UiHost;
+
+impl agent::Host for UiHost {
+    fn event(&self, e: Event) {
+        match e {
+            Event::Log(k, t) => log(k, t),
+            Event::Model(t) => {
+                let mut m = shared().metrics.lock().unwrap();
+                m.ttft = format!("{:.0} ms prefill", t.prompt_ms);
+                m.decode = format!("{:.0} tok/s", t.decode_tps);
+            }
+        }
+    }
+    fn confirm(&self, q: String) -> bool {
+        let (tx, rx) = bounded(1);
+        *shared().confirm.lock().unwrap() = Some(tx);
+        post(Msg::Confirm(q));
+        let yes = rx.recv_timeout(Duration::from_secs(30)).unwrap_or(false);
+        post(Msg::ConfirmDone);
+        yes
+    }
+    fn cancelled(&self) -> bool {
+        shared().cancel.load(Ordering::Relaxed)
+    }
+}
+
+fn answer_confirm(yes: bool) -> bool {
+    match shared().confirm.lock().unwrap().take() {
+        Some(tx) => {
+            let _ = tx.send(yes);
+            true
+        }
+        None => false,
+    }
+}
+
+fn act(a: Action) {
+    if let Err(e) = shared().exec.run(&a, &[]) {
+        log("note", e);
+    }
+}
+
+/// Downscale + mirror the camera frame into the preview and draw the hand.
+fn draw_preview(img: &camera::Image, hand: Option<&Hand>, pinch: bool) -> Vec<u8> {
+    let (pw, ph) = PREVIEW;
+    let mut out = vec![0u8; pw * ph * 4];
+    for y in 0..ph {
+        let sy = y * img.h / ph;
+        for x in 0..pw {
+            let sx = img.w - 1 - x * img.w / pw;
+            let s = (sy * img.w + sx) * 3;
+            let d = (y * pw + x) * 4;
+            // dim the video so the skeleton reads
+            out[d] = (img.rgb[s] as u16 * 5 / 10) as u8;
+            out[d + 1] = (img.rgb[s + 1] as u16 * 5 / 10) as u8;
+            out[d + 2] = (img.rgb[s + 2] as u16 * 6 / 10) as u8;
+            out[d + 3] = 255;
+        }
+    }
+    if let Some(h) = hand {
+        const BONES: [(usize, usize); 21] = [
+            (0, 1),
+            (1, 2),
+            (2, 3),
+            (3, 4),
+            (0, 5),
+            (5, 6),
+            (6, 7),
+            (7, 8),
+            (5, 9),
+            (9, 10),
+            (10, 11),
+            (11, 12),
+            (9, 13),
+            (13, 14),
+            (14, 15),
+            (15, 16),
+            (13, 17),
+            (17, 18),
+            (18, 19),
+            (19, 20),
+            (0, 17),
+        ];
+        let px = |p: crate::gestures::Pt| ((1.0 - p.x) * pw as f32, p.y * ph as f32);
+        let mut dot = |x: f32, y: f32, r: i32, c: [u8; 3]| {
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    let (xx, yy) = (x as i32 + dx, y as i32 + dy);
+                    if dx * dx + dy * dy <= r * r
+                        && xx >= 0
+                        && yy >= 0
+                        && (xx as usize) < pw
+                        && (yy as usize) < ph
+                    {
+                        let d = (yy as usize * pw + xx as usize) * 4;
+                        out[d..d + 3].copy_from_slice(&c);
+                    }
+                }
+            }
+        };
+        for (a, b) in BONES {
+            let ((x0, y0), (x1, y1)) = (px(h[a]), px(h[b]));
+            for k in 0..=12 {
+                let t = k as f32 / 12.0;
+                dot(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, 1, [34, 228, 255]);
+            }
+        }
+        for (i, p) in h.iter().enumerate() {
+            let (x, y) = px(*p);
+            let tip = i == 4 || i == 8;
+            dot(
+                x,
+                y,
+                if tip { 3 } else { 2 },
+                if tip && pinch {
+                    [62, 229, 143]
+                } else {
+                    [255, 255, 255]
+                },
+            );
+        }
+    }
+    out
+}
+
+fn apply(intents: &mut Vec<Intent>, scripted: bool) {
+    let s = shared();
+    let live = s.live.load(Ordering::Relaxed);
+    for it in intents.drain(..) {
+        match it {
+            Intent::Move(x, y) if live => act(Action::Move {
+                x: x as f64,
+                y: y as f64,
+            }),
+            Intent::Click if live => act(Action::Click {
+                x: None,
+                y: None,
+                button: MouseButton::Left,
+                count: 1,
+            }),
+            Intent::RightClick if live => act(Action::Click {
+                x: None,
+                y: None,
+                button: MouseButton::Right,
+                count: 1,
+            }),
+            Intent::DragStart if live => act(Action::Down {
+                button: MouseButton::Left,
+            }),
+            Intent::DragEnd if live => act(Action::Up {
+                button: MouseButton::Left,
+            }),
+            Intent::Scroll(dy) if live => act(Action::Scroll { dx: 0, dy }),
+            // A scripted hand never opens the microphone; the demo brings its own audio.
+            Intent::TalkStart if scripted => post(Msg::Listening(true)),
+            Intent::TalkEnd if scripted => post(Msg::Listening(false)),
+            Intent::TalkStart => {
+                let _ = s.talk.try_send(true);
+            }
+            Intent::TalkEnd => {
+                let _ = s.talk.try_send(false);
+            }
+            Intent::Confirm => {
+                answer_confirm(true);
+            }
+            Intent::Cancel => {
+                if !answer_confirm(false) {
+                    s.cancel.store(true, Ordering::Relaxed);
+                    platform::trigger_stop(1500);
+                }
+            }
+            Intent::Toggle => {
+                let on = !s.live.fetch_xor(true, Ordering::Relaxed);
+                log(
+                    "done",
+                    if on {
+                        "Gesture control on"
+                    } else {
+                        "Gesture control paused (\u{1f91f} again to resume)"
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+fn hands_worker() {
+    let s = shared();
+    // The models (and their GPU device) exist only while the camera is on.
+    let mut tracker: Option<Tracker> = None;
+    let mut idle_since = Instant::now();
+    let mut engine = Engine::new();
+    let (mut seq, mut n, mut last_pose) = (0u64, 0u64, None);
+    let mut ms = vec![];
+    let mut intents = vec![];
+    loop {
+        if !s.cam_run.load(Ordering::Relaxed) {
+            engine.step(None, engine.now(), &mut intents);
+            intents.clear();
+            if tracker.is_some() && idle_since.elapsed() > Duration::from_secs(5) {
+                tracker = None; // release ONNX Runtime + DirectML memory
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
+        }
+        idle_since = Instant::now();
+        if tracker.is_none() {
+            // CPU by default: measured at half the RAM of DirectML for about the
+            // same CPU, and it leaves the RTX to LFM3-Omni. HANDDIVE_HANDS=gpu opts in.
+            let gpu = std::env::var("HANDDIVE_HANDS").is_ok_and(|v| v == "gpu");
+            match Tracker::new(&hands::data_dir().join("models"), gpu) {
+                Ok(t) => {
+                    s.metrics.lock().unwrap().device = t.device.to_string();
+                    tracker = Some(t);
+                }
+                Err(e) => {
+                    log(
+                        "note",
+                        format!("Hand tracking unavailable: {e}. Run `handdive setup`."),
+                    );
+                    s.cam_run.store(false, Ordering::Relaxed);
+                    continue;
+                }
+            }
+        }
+        let tracker = tracker.as_mut().unwrap();
+        let Some(img) = s.mail.next(seq, Duration::from_millis(250)) else {
+            continue;
+        };
+        seq = img.seq;
+        n += 1;
+        // While LFM3-Omni holds the GPU, track at half rate.
+        if GPU.busy.load(Ordering::Acquire) && n % 2 == 1 {
+            continue;
+        }
+        let t0 = Instant::now();
+        let hand = match tracker.step(&hands::Frame {
+            rgb: &img.rgb,
+            w: img.w,
+            h: img.h,
+        }) {
+            Ok((h, _)) => h,
+            Err(e) => {
+                log("note", format!("hand tracking: {e}"));
+                std::thread::sleep(Duration::from_secs(1));
+                continue;
+            }
+        };
+        ms.push(t0.elapsed().as_secs_f32() * 1000.0);
+        let pose = engine.step(hand.as_ref(), engine.now(), &mut intents);
+        if pose != last_pose {
+            last_pose = pose;
+            post(Msg::Gesture(match pose {
+                None => "No hand".into(),
+                Some(Pose::Open) | Some(Pose::Other) => "Hand".into(),
+                Some(p) => format!("{p:?}"),
+            }));
+        }
+        apply(&mut intents, false);
+        if n % 2 == 0 {
+            s.preview.set(
+                PREVIEW.0 as u32,
+                PREVIEW.1 as u32,
+                draw_preview(&img, hand.as_ref(), engine.pinching()),
+            );
+            if let Some(w) = s.waker.get() {
+                w(); // repaint the preview (15 Hz); the view itself is not rebuilt
+            }
+        }
+        s.frames_seen.fetch_add(1, Ordering::Relaxed);
+        if ms.len() >= 30 {
+            let mut m = s.metrics.lock().unwrap();
+            m.hands_ms = ms.iter().sum::<f32>() / ms.len() as f32;
+            m.fps = s
+                .cam_stats
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|c| c.fps)
+                .unwrap_or(0.0);
+            ms.clear();
+            drop(m);
+            if let Some(w) = s.waker.get() {
+                w();
+            }
+        }
+    }
+}
+
+fn audio_worker() {
+    let s = shared();
+    let mut rec: Option<(voice::Recording, Instant)> = None;
+    for start in s.talk_rx.iter() {
+        if start && rec.is_none() {
+            // Warm the model while you talk.
+            std::thread::spawn(|| {
+                if let Err(e) = shared().brain.ensure() {
+                    log("note", format!("LFM3-Omni: {e}"));
+                }
+            });
+            match voice::start() {
+                Ok(r) => {
+                    rec = Some((r, Instant::now()));
+                    post(Msg::Listening(true));
+                }
+                Err(e) => log("note", format!("microphone: {e}")),
+            }
+        } else if !start {
+            let Some((r, t0)) = rec.take() else { continue };
+            post(Msg::Listening(false));
+            let samples = r.finish();
+            if t0.elapsed() < Duration::from_millis(400) {
+                log("note", "That was too short. Hold the fist while you talk.");
+                continue;
+            }
+            match s.brain.transcribe(&samples) {
+                Ok((t, timing)) if !t.is_empty() => {
+                    s.metrics.lock().unwrap().ttft = format!("ASR {:.0} ms", timing.total_ms);
+                    let _ = s.jobs.try_send(t);
+                }
+                Ok(_) => log("note", "I did not catch that."),
+                Err(e) => log("note", format!("speech: {e}")),
+            }
+        }
+    }
+}
+
+fn agent_worker() {
+    let s = shared();
+    for goal in s.jobs_rx.iter() {
+        s.cancel.store(false, Ordering::Relaxed);
+        s.busy.store(true, Ordering::Relaxed);
+        log("you", goal.clone());
+        if let Err(e) = agent::run(
+            &goal,
+            &s.exec,
+            &s.brain,
+            s.laya.load(Ordering::Relaxed),
+            &UiHost,
+        ) {
+            log("note", e);
+        }
+        s.busy.store(false, Ordering::Relaxed);
+    }
+}
+
+/// `--demo <wav>`: the README video. A scripted hand (no camera) drives the
+/// real gesture engine, cursor and Calculator; then the recorded command goes
+/// through LFM3-Omni speech-to-text and the agent on a real web page.
+fn demo_worker() {
+    use crate::gestures::{FIST, hand};
+    let s = shared();
+    let Some(wav) = crate::DEMO.get().cloned() else {
+        return;
+    };
+    let sleep = |ms: u64| std::thread::sleep(Duration::from_millis(ms));
+    std::thread::spawn(|| {
+        let _ = shared().brain.ensure(); // warm the model in the background
+    });
+    // Backdrop: a fresh, private-free Edge window on a public page.
+    let edge = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
+    let profile = std::env::temp_dir().join("handdive-demo-edge");
+    let _ = std::process::Command::new(edge)
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .args([
+            "--no-first-run",
+            "--guest",
+            "--start-maximized",
+            "https://www.rust-lang.org/learn",
+        ])
+        .spawn();
+    let wait = |t: &str| {
+        (0..80).find_map(|_| {
+            platform::find_window(t).or_else(|| {
+                sleep(250);
+                None
+            })
+        })
+    };
+    let Some(web) = wait("Rust Programming Language") else {
+        return log("note", "demo: Edge did not open");
+    };
+    let _ = std::process::Command::new("calc.exe").spawn();
+    let Some(calc) = wait("Calculator") else {
+        return log("note", "demo: Calculator did not open");
+    };
+    sleep(800);
+    platform::place_window(calc, 1250, 110, 560, 780, false);
+    if let Some(me) = platform::find_window_titled("HandDive") {
+        platform::place_window(me, 40, 40, 525, 950, true);
+    }
+    platform::focus_window(calc);
+    sleep(1200);
+    let tree = crate::observe::elements(calc, 1500, 80);
+    let (w, h) = s.exec.display().unwrap_or((1920, 1080));
+    let at = |label: &str| {
+        tree.elements.iter().find(|e| e.label == label).map(|e| {
+            (
+                (e.x + e.w / 2) as f32 / w as f32,
+                (e.y + e.h / 2) as f32 / h as f32,
+            )
+        })
+    };
+    let Some(keys) = ["Seven", "Plus", "Eight", "Equals"]
+        .iter()
+        .map(|k| at(k))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return log("note", "demo: could not read Calculator's buttons");
+    };
+    log("done", "Demo: scripted hand, real cursor, real clicks");
+    let blank = camera::Image {
+        rgb: Arc::new(vec![18; 640 * 360 * 3]),
+        w: 640,
+        h: 360,
+        seq: 0,
+        at: Instant::now(),
+    };
+    let mut engine = Engine::new();
+    let mut intents = vec![];
+    let mut feed = |x: f32, y: f32, pinch: bool, curl: &[usize], show: bool| {
+        let hd = hand(x, y, pinch, curl);
+        let pose = engine.step(
+            if show { Some(&hd) } else { None },
+            engine.now(),
+            &mut intents,
+        );
+        post(Msg::Gesture(match pose {
+            None => "No hand".into(),
+            Some(Pose::Open | Pose::Other) => "Hand (scripted)".into(),
+            Some(p) => format!("{p:?} (scripted)"),
+        }));
+        apply(&mut intents, true);
+        s.preview.set(
+            PREVIEW.0 as u32,
+            PREVIEW.1 as u32,
+            draw_preview(&blank, if show { Some(&hd) } else { None }, pinch),
+        );
+        if let Some(wk) = s.waker.get() {
+            wk();
+        }
+        sleep(33);
+    };
+    let (mut x, mut y) = (0.5f32, 0.6f32);
+    for (tx, ty) in keys {
+        for k in 1..=20 {
+            let t = k as f32 / 20.0;
+            let e = if t < 0.5 {
+                2.0 * t * t
+            } else {
+                1.0 - (-2.0 * t + 2.0).powi(2) / 2.0
+            };
+            feed(x + (tx - x) * e, y + (ty - y) * e, false, &[], true);
+        }
+        (x, y) = (tx, ty);
+        for _ in 0..8 {
+            feed(x, y, false, &[], true);
+        }
+        for _ in 0..4 {
+            feed(x, y, true, &[], true);
+        }
+        for _ in 0..6 {
+            feed(x, y, false, &[], true);
+        }
+    }
+    sleep(500);
+    platform::focus_window(web);
+    let _ = crate::observe::elements(web, 800, 150); // wake Chromium's accessibility tree
+    sleep(600);
+    for _ in 0..40 {
+        feed(0.5, 0.55, false, &FIST, true);
+    }
+    feed(0.5, 0.55, false, &[], false);
+    let Some(samples) = std::fs::read(&wav).ok().and_then(|b| voice::read_wav(&b)) else {
+        return log("note", "demo: cannot read the wav");
+    };
+    match s.brain.transcribe(&samples) {
+        Ok((text, t)) => {
+            s.metrics.lock().unwrap().ttft = format!("ASR {:.0} ms", t.total_ms);
+            let _ = s.jobs.send(text);
+        }
+        Err(e) => log("note", format!("demo speech: {e}")),
+    }
+}
+
+fn spawn(name: &str, f: fn()) {
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(f)
+        .expect("spawn worker");
+}
+
+// ---------------------------------------------------------------- UI
+
+struct State {
+    log: Vec<(&'static str, String)>,
+    cmd: TextEdit,
+    confirm: Option<String>,
+    listening: bool,
+    gesture: String,
+    camera: bool,
+    live: bool,
+    metrics: Metrics,
+    brain_on: bool,
+}
+
+fn init() -> State {
+    State {
+        log: vec![(
+            "done",
+            "Ready. Press Start, then show your hand in the camera.".into(),
+        )],
+        cmd: TextEdit::default(),
+        confirm: None,
+        listening: false,
+        gesture: "Camera off".into(),
+        camera: false,
+        live: true,
+        metrics: Metrics::default(),
+        brain_on: false,
+    }
+}
+
+fn setup(st: &mut State, waker: Waker) {
+    let s = shared();
+    if crate::AUTOSTART.load(Ordering::Relaxed) {
+        st.camera = true;
+        st.gesture = "Looking for a hand".into();
+        s.cam_run.store(true, Ordering::Relaxed);
+    }
+    let _ = s.waker.set(waker);
+    platform::start_watchers();
+    camera::spawn(s.mail.clone(), s.cam_run.clone(), s.cam_stats.clone());
+    spawn("hands", hands_worker);
+    spawn("audio", audio_worker);
+    spawn("agent", agent_worker);
+    spawn("reaper", || {
+        loop {
+            std::thread::sleep(Duration::from_secs(30));
+            shared().brain.reap_idle();
+            if let Some(w) = shared().waker.get() {
+                w();
+            }
+        }
+    });
+    if crate::DEMO.get().is_some() {
+        spawn("demo", demo_worker);
+    }
+    if !Brain::installed() {
+        log(
+            "note",
+            "LFM3-Omni is not installed yet: run `handdive setup` for voice commands.",
+        );
+    }
+}
+
+fn poll(st: &mut State, _: f64, _: &mut Tx) -> bool {
+    let s = shared();
+    let msgs: Vec<Msg> = std::mem::take(&mut *s.inbox.lock().unwrap());
+    let mut changed = !msgs.is_empty();
+    for m in msgs {
+        match m {
+            Msg::Log(k, t) => {
+                st.log.insert(0, (k, t));
+                st.log.truncate(30);
+            }
+            Msg::Confirm(q) => st.confirm = Some(q),
+            Msg::ConfirmDone => st.confirm = None,
+            Msg::Listening(on) => st.listening = on,
+            Msg::Gesture(g) => st.gesture = g,
+        }
+    }
+    let m = s.metrics.lock().unwrap().clone();
+    let brain_on = s.brain.running();
+    let live = s.live.load(Ordering::Relaxed);
+    if m.hands_ms != st.metrics.hands_ms
+        || brain_on != st.brain_on
+        || live != st.live
+        || m.ttft != st.metrics.ttft
+    {
+        st.metrics = m;
+        st.brain_on = brain_on;
+        st.live = live;
+        if let Some(l) = *s.brain.load_ms.lock().unwrap() {
+            st.metrics.brain = format!("loaded in {:.1} s", l / 1000.0);
+        }
+        changed = true;
+    }
+    changed
+}
+
+fn rgb(r: u8, g: u8, b: u8) -> Color {
+    Color::srgb_u8(r, g, b)
+}
+
+/// A pill-shaped button: centred label on a filled capsule.
+fn button(key: &'static str, label: &str, size: f32, fg: Color, bg: Color, h: f32) -> El {
+    row()
+        .key(key)
+        .h(h)
+        .px(h * 0.55)
+        .center()
+        .radius(h / 2.0)
+        .fill(bg)
+        .child(
+            text(label.to_string())
+                .font(TextStyle::new(size, 700.0))
+                .color(fg),
+        )
+}
+
+fn pill(label: &str, on: bool, busy: bool) -> El {
+    let dot = el().size(7.0, 7.0).radius(3.5).fill(if busy {
+        rgb(255, 181, 71)
+    } else if on {
+        rgb(62, 229, 143)
+    } else {
+        rgb(68, 75, 102)
+    });
+    row()
+        .gap(6.0)
+        .center_y()
+        .px(10.0)
+        .h(24.0)
+        .radius(12.0)
+        .fill(rgb(22, 25, 38))
+        .child(dot)
+        .child(
+            text(label.to_string())
+                .font(TextStyle::new(12.0, 500.0))
+                .color(if on {
+                    rgb(238, 241, 255)
+                } else {
+                    rgb(140, 147, 179)
+                }),
+        )
+}
+
+fn legend(icon: &str, what: &str) -> El {
+    row()
+        .gap(8.0)
+        .center_y()
+        .px(10.0)
+        .h(32.0)
+        .grow(1.0)
+        .radius(10.0)
+        .fill(rgb(18, 21, 32))
+        .child(text(icon.to_string()).font(TextStyle::new(15.0, 400.0)))
+        .child(
+            text(what.to_string())
+                .font(TextStyle::new(12.0, 400.0))
+                .color(rgb(160, 167, 196)),
+        )
+}
+
+fn view(st: &State, _: &mut Cx<State>) -> El {
+    let s = shared();
+    let accent = rgb(34, 228, 255);
+    let violet = rgb(163, 91, 255);
+    let fg = rgb(238, 241, 255);
+    let dim = rgb(140, 147, 179);
+
+    let start = button(
+        "power",
+        if st.camera { "Stop" } else { "Start" },
+        13.0,
+        if st.camera { fg } else { rgb(6, 16, 24) },
+        if st.camera { rgb(30, 34, 50) } else { accent },
+        34.0,
+    )
+    .on_press(|st: &mut State| {
+        st.camera = !st.camera;
+        shared().cam_run.store(st.camera, Ordering::Relaxed);
+        st.gesture = if st.camera {
+            "Looking for a hand".into()
+        } else {
+            "Camera off".into()
+        };
+    });
+    let header = row()
+        .w_full()
+        .justify_between()
+        .center_y()
+        .child(
+            col()
+                .gap(2.0)
+                .child(
+                    text("HandDive")
+                        .font(TextStyle::new(20.0, 800.0))
+                        .color(accent),
+                )
+                .child(
+                    text("gestures + voice, on your GPU")
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(dim),
+                ),
+        )
+        .child(start);
+
+    let pills = row()
+        .gap(6.0)
+        .child(pill("Agent", !platform::is_stopped(), false))
+        .child(pill(
+            &format!(
+                "Hands {}",
+                if st.metrics.device.is_empty() {
+                    ""
+                } else {
+                    &st.metrics.device
+                }
+            ),
+            st.camera,
+            false,
+        ))
+        .child(pill("LFM3-Omni", st.brain_on, st.listening && !st.brain_on))
+        .child(
+            pill("laya", s.laya.load(Ordering::Relaxed), false).on_press(|_: &mut State| {
+                let on = !shared().laya.fetch_xor(true, Ordering::Relaxed);
+                log(
+                    "done",
+                    if on {
+                        "laya System 1 on (start engine/laya_worker.py)"
+                    } else {
+                        "laya System 1 off"
+                    },
+                );
+            }),
+        );
+
+    let hud = row()
+        .w_full()
+        .justify_between()
+        .padding(8.0)
+        .child(button(
+            "gesture",
+            &st.gesture,
+            12.0,
+            fg,
+            rgb(5, 6, 11),
+            24.0,
+        ))
+        .child(
+            button(
+                "mode",
+                if st.live { "Controlling" } else { "Paused" },
+                12.0,
+                if st.live { rgb(6, 16, 24) } else { fg },
+                if st.live {
+                    rgb(62, 229, 143)
+                } else {
+                    rgb(5, 6, 11)
+                },
+                24.0,
+            )
+            .on_press(|_: &mut State| {
+                shared().live.fetch_xor(true, Ordering::Relaxed);
+            }),
+        );
+    let mut stage = col()
+        .key("stage")
+        .w_full()
+        .h(236.0)
+        .radius(16.0)
+        .fill(rgb(5, 6, 11))
+        .pixels(&s.preview)
+        .child(hud);
+    if st.listening {
+        stage = stage.child(row().w_full().grow(1.0).center().child(button(
+            "listening",
+            "\u{25cf} Listening\u{2026} open your fist to send",
+            12.0,
+            fg,
+            rgb(255, 77, 122),
+            28.0,
+        )));
+    }
+
+    let legend_grid = col()
+        .gap(6.0)
+        .child(
+            row()
+                .gap(6.0)
+                .child(legend("\u{1f590}", "Palm moves cursor"))
+                .child(legend("\u{1f90f}", "Pinch click \u{b7} hold drags")),
+        )
+        .child(
+            row()
+                .gap(6.0)
+                .child(legend("\u{1f90c}", "Middle pinch right-click"))
+                .child(legend("\u{270c}", "Two fingers scroll")),
+        )
+        .child(
+            row()
+                .gap(6.0)
+                .child(legend("\u{270a}", "Fist = push to talk"))
+                .child(legend("\u{1f44d}\u{1f44e}", "Confirm \u{b7} cancel")),
+        )
+        .child(
+            row()
+                .gap(6.0)
+                .child(legend("\u{1f918}", "Pause \u{b7} resume"))
+                .child(legend("Esc", "Esc twice stops all")),
+        );
+
+    let field = text_input(&st.cmd, TextStyle::new(13.0, 400.0))
+        .key("cmd")
+        .label("Command")
+        .grow(1.0)
+        .min_h(36.0)
+        .padding(8.0)
+        .radius(10.0)
+        .fill(rgb(10, 12, 20))
+        .on_edit(|st: &mut State| &mut st.cmd)
+        .on_submit(|st: &mut State, _: &mut Tx| {
+            let t = std::mem::take(&mut st.cmd.text);
+            if !t.trim().is_empty() {
+                let _ = shared().jobs.try_send(t.trim().to_string());
+            }
+            st.cmd = TextEdit::default();
+        });
+    let mut brain_box = col()
+        .w_full()
+        .gap(8.0)
+        .padding(12.0)
+        .radius(14.0)
+        .fill(rgb(14, 16, 26))
+        .child(text("COMMAND").font(TextStyle::new(11.0, 700.0)).color(dim))
+        .child(row().w_full().gap(6.0).child(field));
+    if let Some(q) = &st.confirm {
+        brain_box = brain_box.child(
+            col()
+                .gap(8.0)
+                .padding(10.0)
+                .radius(10.0)
+                .fill(rgb(40, 30, 10))
+                .child(text(q.clone()).font(type_::BODY).color(fg))
+                .child(
+                    row()
+                        .gap(8.0)
+                        .child(
+                            button(
+                                "yes",
+                                "\u{1f44d} Do it",
+                                12.0,
+                                rgb(27, 18, 0),
+                                rgb(255, 181, 71),
+                                28.0,
+                            )
+                            .on_press(|_: &mut State| {
+                                answer_confirm(true);
+                            }),
+                        )
+                        .child(
+                            button("no", "\u{1f44e} Cancel", 12.0, fg, rgb(30, 34, 50), 28.0)
+                                .on_press(|_: &mut State| {
+                                    answer_confirm(false);
+                                }),
+                        ),
+                ),
+        );
+    }
+    let mut lines = col().gap(4.0);
+    for (i, (k, t)) in st.log.iter().enumerate() {
+        let c = match *k {
+            "you" => accent,
+            "note" => rgb(255, 77, 122),
+            "system 0" | "system 1" => violet,
+            _ => rgb(62, 229, 143),
+        };
+        lines = lines.child(
+            row()
+                .key(format!("log-{}-{i}", st.log.len()))
+                .gap(8.0)
+                .padding(6.0)
+                .radius(8.0)
+                .fill(rgb(10, 12, 20))
+                .child(el().w(2.0).h(16.0).fill(c))
+                .child(
+                    text(k.to_string())
+                        .w(58.0)
+                        .font(TextStyle::new(11.0, 600.0))
+                        .color(dim),
+                )
+                .child(
+                    text(t.clone())
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .max_lines(2)
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(fg),
+                ),
+        );
+    }
+    brain_box = brain_box.child(
+        lines
+            .scroll(rune::ScrollSpec::default())
+            .shrink()
+            .min_h(0.0)
+            .max_h(220.0),
+    );
+
+    let m = &st.metrics;
+    let metric = |k: &str, v: String| {
+        row()
+            .gap(4.0)
+            .child(
+                text(k.to_string())
+                    .font(TextStyle::new(11.0, 400.0))
+                    .color(dim),
+            )
+            .child(
+                text(if v.is_empty() { "\u{2013}".into() } else { v })
+                    .font(TextStyle::new(11.0, 700.0))
+                    .color(fg),
+            )
+    };
+    let footer = row()
+        .gap(12.0)
+        .child(metric(
+            "hands",
+            if m.hands_ms > 0.0 {
+                format!("{:.1} ms", m.hands_ms)
+            } else {
+                String::new()
+            },
+        ))
+        .child(metric(
+            "camera",
+            if m.fps > 0.0 {
+                format!("{:.0} fps", m.fps)
+            } else {
+                String::new()
+            },
+        ))
+        .child(metric("model", m.ttft.clone()))
+        .child(metric("decode", m.decode.clone()));
+
+    col()
+        .w_full()
+        .h_full()
+        .padding(14.0)
+        .gap(10.0)
+        .fill(rgb(7, 9, 16))
+        .child(header)
+        .child(pills)
+        .child(stage)
+        .child(legend_grid)
+        .child(brain_box.grow(1.0).shrink().min_h(0.0))
+        .child(footer)
+}
+
+fn on_key(_: &mut State, k: &rune::KeyEvent, _: &mut Tx) -> bool {
+    let _ = (tok::theme(true), k);
+    false
+}
+
+pub fn run() {
+    rune::run(AppSpec::<State> {
+        setup: Some(setup),
+        poll: Some(poll),
+        on_key: Some(on_key),
+        min_size: Some((380.0, 600.0)),
+        ..AppSpec::new("HandDive", (420.0, 760.0), init, view)
+    });
+    shared().brain.stop();
+}
