@@ -8,15 +8,20 @@
 
 mod agent;
 mod app;
+mod avatar;
 mod bench;
 mod brain;
 mod camera;
 mod gestures;
 mod hands;
 mod input;
+mod launch;
+mod laya;
 mod observe;
 mod platform;
 mod setup;
+mod snap;
+mod speech;
 mod voice;
 
 use std::sync::atomic::AtomicBool;
@@ -39,6 +44,9 @@ COMMANDS:
     setup        Download the runtimes and models (~2.4 GB with CUDA, once)
     bench        Measure this machine (capture, OCR, hands, LFM3-Omni)
     hands-test   Run hand tracking on an image: --image <file> [--out <prefix>]
+    ask <text>   Run one command or question through the agent (add --dry-run to only log)
+    say <text>   Speak a line with the voice-reply engine
+    laya-setup   Install laya-browser + laya-cua (the app also does this by itself)
     doctor       Print what HandDive can see (JSON)
     help         Show this text
 
@@ -116,6 +124,20 @@ fn main() {
             brain: !args.iter().any(|a| a == "--no-brain"),
         }),
         "hands-test" => hands_test(&args),
+        "ask" => ask(&args),
+        "say" => {
+            speech::say(args[1..].join(" "));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            while speech::speaking() {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+        "laya-setup" => {
+            if let Err(e) = laya::install(&|l| println!("{l}")) {
+                eprintln!("laya setup: {e}");
+                std::process::exit(1);
+            }
+        }
         "doctor" => println!(
             "{}",
             serde_json::to_string_pretty(&platform::doctor()).unwrap()
@@ -127,6 +149,58 @@ fn main() {
             std::process::exit(2);
         }
     }
+}
+
+struct CliHost;
+
+impl agent::Host for CliHost {
+    fn event(&self, e: agent::Event) {
+        match e {
+            agent::Event::Log(k, t) => println!("[{k}] {t}"),
+            agent::Event::Model(t) => println!(
+                "  model: {:.0} ms ({} prompt tokens, {:.0} tok/s)",
+                t.total_ms, t.prompt_tokens, t.decode_tps
+            ),
+        }
+    }
+    fn confirm(&self, q: String) -> bool {
+        println!("[confirm] {q} -> no (CLI)");
+        false
+    }
+    fn cancelled(&self) -> bool {
+        false
+    }
+}
+
+/// `handdive ask "<text>"`: one agent run from the terminal.
+fn ask(args: &[String]) {
+    let text: Vec<&str> = args[1..]
+        .iter()
+        .filter(|a| !a.starts_with("--"))
+        .map(String::as_str)
+        .collect();
+    let text = text.join(" ");
+    platform::start_watchers();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let exec = input::Executor::new(DRY_RUN.load(std::sync::atomic::Ordering::Relaxed));
+    let brain = brain::Brain::new();
+    let use_laya = laya::installed() && !args.iter().any(|a| a == "--no-laya");
+    if use_laya {
+        if let Err(e) = laya::ensure() {
+            println!("laya: {e}");
+        }
+    }
+    let t0 = std::time::Instant::now();
+    if let Err(e) = agent::run(&text, &exec, &brain, use_laya, &CliHost) {
+        println!("[error] {e}");
+    }
+    println!("total {} ms", t0.elapsed().as_millis());
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    while speech::speaking() {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    brain.stop();
+    laya::stop();
 }
 
 /// Run the hand tracker on an image file: draws landmarks into `<out>-cpu.png`

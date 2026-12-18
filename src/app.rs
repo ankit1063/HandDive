@@ -4,17 +4,20 @@
 //!   camera  -> single-slot mailbox (never queues)
 //!   hands   -> palm/landmark ONNX + gesture FSM -> executor (cursor, clicks)
 //!   audio   -> push-to-talk recording, released when you open your fist
-//!   agent   -> one command at a time: instant / laya / LFM3-Omni on CUDA
-//!   reaper  -> stops the LFM3-Omni sidecar after idle minutes
+//!   agent   -> one command at a time: instant / laya / LFM3-1.7B / LFM3-Omni on CUDA
+//!   snap    -> finger-snap listener (only while the camera and Snap are on)
+//!   avatar  -> draws the animated face (8-15 fps, tiny buffer)
+//!   reaper  -> stops the model sidecars after idle minutes
 //! The UI thread only renders; workers post events and wake it.
 
 use crate::agent::{self, Event};
+use crate::avatar::{self, Mood};
 use crate::brain::{Brain, GPU};
 use crate::camera::{self, Mailbox};
 use crate::gestures::{Engine, Hand, Intent, Pose};
 use crate::hands::{self, Tracker};
 use crate::input::{Action, Executor, MouseButton};
-use crate::{platform, voice};
+use crate::{gestures, laya, platform, snap, speech, voice};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use rune::tok::{self, type_};
 use rune::{
@@ -42,6 +45,7 @@ enum Msg {
     ConfirmDone,
     Listening(bool),
     Gesture(String),
+    Mood,
 }
 
 struct Shared {
@@ -64,6 +68,11 @@ struct Shared {
     confirm: Mutex<Option<Sender<bool>>>,
     frames_seen: AtomicU32,
     busy: AtomicBool,
+    avatar: Pixels,
+    listening: AtomicBool,
+    snap_on: AtomicBool,
+    /// Last pose seen and when (for snap + gesture combos).
+    pose: Mutex<(Option<Pose>, Instant)>,
 }
 
 fn shared() -> &'static Shared {
@@ -83,7 +92,7 @@ fn shared() -> &'static Shared {
                 vec![12; PREVIEW.0 * PREVIEW.1 * 4],
             ),
             live: AtomicBool::new(true),
-            laya: AtomicBool::new(false),
+            laya: AtomicBool::new(laya::installed()),
             cancel: AtomicBool::new(false),
             inbox: Mutex::new(vec![]),
             metrics: Mutex::new(Metrics::default()),
@@ -95,12 +104,23 @@ fn shared() -> &'static Shared {
             confirm: Mutex::new(None),
             frames_seen: AtomicU32::new(0),
             busy: AtomicBool::new(false),
+            avatar: Pixels::from_rgba(
+                avatar::SIZE as u32,
+                avatar::SIZE as u32,
+                vec![8; avatar::SIZE * avatar::SIZE * 4],
+            ),
+            listening: AtomicBool::new(false),
+            snap_on: AtomicBool::new(true),
+            pose: Mutex::new((None, Instant::now())),
         }
     })
 }
 
 fn post(m: Msg) {
     let s = shared();
+    if let Msg::Listening(on) = m {
+        s.listening.store(on, Ordering::Relaxed);
+    }
     s.inbox.lock().unwrap().push(m);
     if let Some(w) = s.waker.get() {
         w();
@@ -243,15 +263,24 @@ fn apply(intents: &mut Vec<Intent>, scripted: bool) {
     let live = s.live.load(Ordering::Relaxed);
     for it in intents.drain(..) {
         match it {
-            Intent::Move(x, y) if live => act(Action::Move {
-                x: x as f64,
-                y: y as f64,
-            }),
+            Intent::Move(x, y) if live => {
+                platform::note_hand_move();
+                act(Action::Move {
+                    x: x as f64,
+                    y: y as f64,
+                })
+            }
             Intent::Click if live => act(Action::Click {
                 x: None,
                 y: None,
                 button: MouseButton::Left,
                 count: 1,
+            }),
+            Intent::DoubleClick if live => act(Action::Click {
+                x: None,
+                y: None,
+                button: MouseButton::Left,
+                count: 2,
             }),
             Intent::RightClick if live => act(Action::Click {
                 x: None,
@@ -364,6 +393,9 @@ fn hands_worker() {
         };
         ms.push(t0.elapsed().as_secs_f32() * 1000.0);
         let pose = engine.step(hand.as_ref(), engine.now(), &mut intents);
+        if pose.is_some() {
+            *s.pose.lock().unwrap() = (pose, Instant::now());
+        }
         if pose != last_pose {
             last_pose = pose;
             post(Msg::Gesture(match pose {
@@ -408,10 +440,16 @@ fn audio_worker() {
     let mut rec: Option<(voice::Recording, Instant)> = None;
     for start in s.talk_rx.iter() {
         if start && rec.is_none() {
-            // Warm the model while you talk.
+            // Warm the models while you talk.
+            speech::hush();
             std::thread::spawn(|| {
                 if let Err(e) = shared().brain.ensure() {
                     log("note", format!("LFM3-Omni: {e}"));
+                }
+                if Brain::mind_installed() {
+                    if let Err(e) = shared().brain.ensure_mind() {
+                        log("note", format!("LFM3-1.7B: {e}"));
+                    }
                 }
             });
             match voice::start() {
@@ -458,6 +496,197 @@ fn agent_worker() {
         }
         s.busy.store(false, Ordering::Relaxed);
     }
+}
+
+/// What a finger snap does, depending on the gesture shown just before it.
+fn on_snap(kind: snap::Snap) {
+    use crate::launch;
+    let s = shared();
+    if !s.live.load(Ordering::Relaxed) {
+        return;
+    }
+    let (pose, at) = *s.pose.lock().unwrap();
+    let pose = if at.elapsed() < Duration::from_millis(1200) {
+        pose
+    } else {
+        None
+    };
+    let (what, a): (&str, Option<Action>) = match (kind, pose) {
+        (snap::Snap::Double, _) => {
+            // Hands-free voice: listen for 4 s, then send.
+            let _ = s.talk.try_send(true);
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_secs(4));
+                let _ = shared().talk.try_send(false);
+            });
+            ("Double snap: listening for 4 s", None)
+        }
+        (_, Some(Pose::Victory)) => ("Snap + \u{270c} open Chrome", Some(launch::browse("", &[]))),
+        (_, Some(Pose::Point)) => (
+            "Snap + \u{261d} show desktop",
+            Some(Action::Key {
+                keys: "win+d".into(),
+            }),
+        ),
+        (_, Some(Pose::Rock)) => (
+            "Snap + \u{1f918} screenshot",
+            Some(Action::Key {
+                keys: "win+shift+s".into(),
+            }),
+        ),
+        (_, Some(Pose::ThumbUp)) => (
+            "Snap + \u{1f44d} new Chrome tab",
+            Some(launch::browse("", &["--new-tab"])),
+        ),
+        _ => ("Snap: open This PC", launch::parse("open my computer")),
+    };
+    if let Some(a) = a {
+        act(a);
+    }
+    log("done", what);
+}
+
+fn snap_worker() {
+    let s = shared();
+    let (tx, rx) = bounded(4);
+    let mut listener: Option<snap::Listener> = None;
+    loop {
+        let want = s.snap_on.load(Ordering::Relaxed) && s.cam_run.load(Ordering::Relaxed);
+        if want && listener.is_none() {
+            match snap::listen(tx.clone()) {
+                Ok(l) => listener = Some(l),
+                Err(e) => {
+                    log("note", format!("snap: {e}"));
+                    s.snap_on.store(false, Ordering::Relaxed);
+                }
+            }
+        } else if !want && listener.is_some() {
+            listener = None; // releases the microphone
+        }
+        if let Ok(k) = rx.recv_timeout(Duration::from_millis(300)) {
+            if !s.listening.load(Ordering::Relaxed) {
+                on_snap(k);
+            }
+        }
+    }
+}
+
+fn mood() -> Mood {
+    let s = shared();
+    if s.listening.load(Ordering::Relaxed) {
+        Mood::Listening
+    } else if speech::speaking() {
+        Mood::Speaking
+    } else if s.busy.load(Ordering::Relaxed) {
+        if GPU.busy.load(Ordering::Acquire) {
+            Mood::Thinking
+        } else {
+            Mood::Acting
+        }
+    } else {
+        Mood::Idle
+    }
+}
+
+fn avatar_worker() {
+    let s = shared();
+    let t0 = Instant::now();
+    let mut buf = vec![0u8; avatar::SIZE * avatar::SIZE * 4];
+    let (w, h) = s.exec.display().unwrap_or((1920, 1080));
+    let mut last = Mood::Idle;
+    loop {
+        let m = mood();
+        let look = s
+            .exec
+            .cursor()
+            .map(|(x, y)| (x as f32 / w as f32, y as f32 / h as f32))
+            .unwrap_or((0.5, 0.5));
+        avatar::draw(t0.elapsed().as_secs_f32(), m, look, &mut buf);
+        s.avatar
+            .set(avatar::SIZE as u32, avatar::SIZE as u32, buf.clone());
+        if m != last {
+            last = m;
+            post(Msg::Mood);
+        } else if let Some(wk) = s.waker.get() {
+            wk();
+        }
+        std::thread::sleep(Duration::from_millis(if m == Mood::Idle {
+            120
+        } else {
+            66
+        }));
+    }
+}
+
+fn start_laya_install() {
+    if laya::installing() || laya::installed() {
+        return;
+    }
+    std::thread::spawn(|| {
+        log(
+            "done",
+            "Setting up laya-browser + laya-cua in the background (one time)",
+        );
+        match laya::install(&|line| log("done", line)) {
+            Ok(()) => {
+                shared().laya.store(true, Ordering::Relaxed);
+                std::thread::spawn(|| {
+                    let _ = laya::ensure();
+                });
+            }
+            Err(e) => log(
+                "note",
+                format!("laya setup: {e}. Click the laya pill to retry."),
+            ),
+        }
+    });
+}
+
+/// Refresh: stop what is running, clear the log, restart the camera pipeline
+/// and re-check which models are installed.
+fn refresh(st: &mut State) {
+    let s = shared();
+    s.cancel.store(true, Ordering::Relaxed);
+    platform::trigger_stop(400);
+    let _ = answer_confirm(false);
+    speech::hush();
+    st.log.clear();
+    st.confirm = None;
+    st.listening = false;
+    s.listening.store(false, Ordering::Relaxed);
+    *s.metrics.lock().unwrap() = Metrics::default();
+    st.metrics = Metrics::default();
+    if st.camera {
+        s.cam_run.store(false, Ordering::Relaxed);
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(600));
+            shared().cam_run.store(true, Ordering::Relaxed);
+        });
+        st.gesture = "Looking for a hand".into();
+    }
+    apply_window(st.glass, st.pinned);
+    let mut status = vec![];
+    status.push(if Brain::installed() {
+        "LFM3-Omni \u{2713}"
+    } else {
+        "LFM3-Omni missing"
+    });
+    status.push(if Brain::mind_installed() {
+        "LFM3-1.7B \u{2713}"
+    } else {
+        "LFM3-1.7B missing"
+    });
+    status.push(if laya::installed() {
+        "laya \u{2713}"
+    } else if laya::installing() {
+        "laya installing"
+    } else {
+        "laya missing"
+    });
+    st.log.push((
+        "done",
+        format!("Refreshed \u{b7} {}", status.join(" \u{b7} ")),
+    ));
 }
 
 /// `--demo <wav>`: the README video. A scripted hand (no camera) drives the
@@ -618,6 +847,25 @@ struct State {
     live: bool,
     metrics: Metrics,
     brain_on: bool,
+    mind_on: bool,
+    mood: Mood,
+    glass: usize,
+    pinned: bool,
+    show_legend: bool,
+}
+
+const GLASS: [(u8, &str); 4] = [
+    (255, "Solid"),
+    (230, "Glass 90%"),
+    (196, "Glass 77%"),
+    (158, "Glass 62%"),
+];
+
+fn apply_window(glass: usize, pinned: bool) {
+    if let Some(h) = platform::find_window_titled(platform::DOCK_TITLE) {
+        platform::set_opacity(h, GLASS[glass % GLASS.len()].0);
+        platform::set_topmost(h, pinned);
+    }
 }
 
 fn init() -> State {
@@ -634,6 +882,11 @@ fn init() -> State {
         live: true,
         metrics: Metrics::default(),
         brain_on: false,
+        mind_on: false,
+        mood: Mood::Idle,
+        glass: 1,
+        pinned: true,
+        show_legend: false,
     }
 }
 
@@ -650,10 +903,23 @@ fn setup(st: &mut State, waker: Waker) {
     spawn("hands", hands_worker);
     spawn("audio", audio_worker);
     spawn("agent", agent_worker);
+    spawn("snap", snap_worker);
+    spawn("avatar", avatar_worker);
+    // See-through and on top, so you can watch it work on what is behind.
+    spawn("window", || {
+        for _ in 0..50 {
+            if platform::find_window_titled(platform::DOCK_TITLE).is_some() {
+                apply_window(1, true);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
     spawn("reaper", || {
         loop {
             std::thread::sleep(Duration::from_secs(30));
             shared().brain.reap_idle();
+            laya::reap_idle();
             if let Some(w) = shared().waker.get() {
                 w();
             }
@@ -667,6 +933,15 @@ fn setup(st: &mut State, waker: Waker) {
             "note",
             "LFM3-Omni is not installed yet: run `handdive setup` for voice commands.",
         );
+    } else if !Brain::mind_installed() {
+        log(
+            "note",
+            "LFM3-1.7B (the brain) is missing: run `handdive setup` again to add it.",
+        );
+    }
+    if !laya::installed() && crate::setup::has_nvidia() && !crate::DRY_RUN.load(Ordering::Relaxed) {
+        // Set up laya-browser + laya-cua in the background, once.
+        start_laya_install();
     }
 }
 
@@ -684,11 +959,19 @@ fn poll(st: &mut State, _: f64, _: &mut Tx) -> bool {
             Msg::ConfirmDone => st.confirm = None,
             Msg::Listening(on) => st.listening = on,
             Msg::Gesture(g) => st.gesture = g,
+            Msg::Mood => {}
         }
     }
     let m = s.metrics.lock().unwrap().clone();
     let brain_on = s.brain.running();
+    let mind_on = s.brain.mind_running();
     let live = s.live.load(Ordering::Relaxed);
+    let md = mood();
+    if md != st.mood || mind_on != st.mind_on {
+        st.mood = md;
+        st.mind_on = mind_on;
+        changed = true;
+    }
     if m.hands_ms != st.metrics.hands_ms
         || brain_on != st.brain_on
         || live != st.live
@@ -793,6 +1076,25 @@ fn view(st: &State, _: &mut Cx<State>) -> El {
             "Camera off".into()
         };
     });
+    let small =
+        |key: &'static str, label: &str| button(key, label, 11.0, fg, rgb(30, 34, 50), 26.0);
+    let refresh_btn = small("refresh", "\u{21bb} Refresh").on_press(|st: &mut State| refresh(st));
+    let glass_btn = small("glass", GLASS[st.glass % GLASS.len()].1).on_press(|st: &mut State| {
+        st.glass = (st.glass + 1) % GLASS.len();
+        apply_window(st.glass, st.pinned);
+    });
+    let pin_btn = small(
+        "pin",
+        if st.pinned {
+            "\u{1f4cc} On top"
+        } else {
+            "Not on top"
+        },
+    )
+    .on_press(|st: &mut State| {
+        st.pinned = !st.pinned;
+        apply_window(st.glass, st.pinned);
+    });
     let header = row()
         .w_full()
         .justify_between()
@@ -811,7 +1113,21 @@ fn view(st: &State, _: &mut Cx<State>) -> El {
                         .color(dim),
                 ),
         )
-        .child(start);
+        .child(row().gap(6.0).center_y().child(refresh_btn).child(start));
+    let legend_btn = small(
+        "legend",
+        if st.show_legend {
+            "Hide gestures"
+        } else {
+            "\u{270b} Gestures"
+        },
+    )
+    .on_press(|st: &mut State| st.show_legend = !st.show_legend);
+    let window_row = row()
+        .gap(6.0)
+        .child(glass_btn)
+        .child(pin_btn)
+        .child(legend_btn);
 
     let pills = row()
         .gap(6.0)
@@ -829,18 +1145,107 @@ fn view(st: &State, _: &mut Cx<State>) -> El {
             false,
         ))
         .child(pill("LFM3-Omni", st.brain_on, st.listening && !st.brain_on))
+        .child(pill("LFM3-1.7B", st.mind_on, false))
         .child(
-            pill("laya", s.laya.load(Ordering::Relaxed), false).on_press(|_: &mut State| {
-                let on = !shared().laya.fetch_xor(true, Ordering::Relaxed);
+            pill("laya", s.laya.load(Ordering::Relaxed), laya::installing()).on_press(
+                |_: &mut State| {
+                    if !laya::installed() {
+                        if laya::installing() {
+                            log("done", "laya is still installing\u{2026}");
+                        } else {
+                            start_laya_install();
+                        }
+                        return;
+                    }
+                    let on = !shared().laya.fetch_xor(true, Ordering::Relaxed);
+                    if on {
+                        std::thread::spawn(|| {
+                            if let Err(e) = laya::ensure() {
+                                log("note", format!("laya: {e}"));
+                            }
+                        });
+                    } else {
+                        laya::stop();
+                    }
+                    log(
+                        "done",
+                        if on {
+                            "laya-browser + laya-cua on"
+                        } else {
+                            "laya off (worker stopped)"
+                        },
+                    );
+                },
+            ),
+        );
+    let toggles = row()
+        .gap(6.0)
+        .child(
+            pill("Voice replies", !speech::muted(), false).on_press(|_: &mut State| {
+                speech::set_muted(!speech::muted());
+            }),
+        )
+        .child(
+            pill("Snap \u{1faf0}", s.snap_on.load(Ordering::Relaxed), false).on_press(
+                |_: &mut State| {
+                    shared().snap_on.fetch_xor(true, Ordering::Relaxed);
+                },
+            ),
+        )
+        .child(
+            pill(
+                &format!("Reach: {}", gestures::RANGE_NAMES[gestures::range()]),
+                true,
+                false,
+            )
+            .on_press(|_: &mut State| {
+                gestures::set_range(gestures::range() + 1);
                 log(
                     "done",
-                    if on {
-                        "laya System 1 on (start engine/laya_worker.py)"
-                    } else {
-                        "laya System 1 off"
-                    },
+                    format!(
+                        "Cursor reach: {} (smaller hand moves cover the screen)",
+                        gestures::RANGE_NAMES[gestures::range()]
+                    ),
                 );
             }),
+        );
+
+    let caption = st
+        .log
+        .iter()
+        .find(|(k, _)| matches!(*k, "says" | "done" | "you" | "system 0" | "system 1"))
+        .map(|(_, t)| t.clone())
+        .unwrap_or_else(|| "Make a fist and talk, or type below.".into());
+    let face = row()
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .padding(8.0)
+        .radius(16.0)
+        .fill(rgb(5, 6, 11))
+        .child(
+            el().key("avatar")
+                .size(avatar::SIZE as f32, avatar::SIZE as f32)
+                .radius(avatar::SIZE as f32 / 2.0)
+                .pixels(&s.avatar),
+        )
+        .child(
+            col()
+                .gap(6.0)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .child(
+                    text(st.mood.label().to_string())
+                        .font(TextStyle::new(15.0, 800.0))
+                        .color(accent),
+                )
+                .child(
+                    text(caption)
+                        .max_lines(4)
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(fg),
+                ),
         );
 
     let hud = row()
@@ -875,7 +1280,7 @@ fn view(st: &State, _: &mut Cx<State>) -> El {
     let mut stage = col()
         .key("stage")
         .w_full()
-        .h(236.0)
+        .h(190.0)
         .radius(16.0)
         .fill(rgb(5, 6, 11))
         .pixels(&s.preview)
@@ -904,6 +1309,21 @@ fn view(st: &State, _: &mut Cx<State>) -> El {
                 .gap(6.0)
                 .child(legend("\u{1f90c}", "Middle pinch right-click"))
                 .child(legend("\u{270c}", "Two fingers scroll")),
+        )
+        .child(
+            row()
+                .gap(6.0)
+                .child(legend("\u{1f48d}", "Ring pinch double-click"))
+                .child(legend("\u{1faf0}", "Snap opens This PC")),
+        )
+        .child(
+            row()
+                .gap(6.0)
+                .child(legend(
+                    "\u{270c}+\u{1faf0}",
+                    "Chrome \u{b7} \u{261d}+\u{1faf0} desktop",
+                ))
+                .child(legend("\u{1faf0}\u{1faf0}", "Double snap = talk 4 s")),
         )
         .child(
             row()
@@ -979,6 +1399,7 @@ fn view(st: &State, _: &mut Cx<State>) -> El {
     for (i, (k, t)) in st.log.iter().enumerate() {
         let c = match *k {
             "you" => accent,
+            "says" => rgb(255, 181, 71),
             "note" => rgb(255, 77, 122),
             "system 0" | "system 1" => violet,
             _ => rgb(62, 229, 143),
@@ -1059,9 +1480,12 @@ fn view(st: &State, _: &mut Cx<State>) -> El {
         .gap(10.0)
         .fill(rgb(7, 9, 16))
         .child(header)
+        .child(window_row)
         .child(pills)
+        .child(toggles)
+        .child(face)
         .child(stage)
-        .child(legend_grid)
+        .child(if st.show_legend { legend_grid } else { el() })
         .child(brain_box.grow(1.0).shrink().min_h(0.0))
         .child(footer)
 }
@@ -1076,8 +1500,9 @@ pub fn run() {
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(on_key),
-        min_size: Some((380.0, 600.0)),
-        ..AppSpec::new("HandDive", (420.0, 760.0), init, view)
+        min_size: Some((400.0, 640.0)),
+        ..AppSpec::new("HandDive", (440.0, 800.0), init, view)
     });
     shared().brain.stop();
+    laya::stop();
 }

@@ -65,6 +65,12 @@ pub enum Action {
     },
     /// Bring the window the user was working in back to the front.
     FocusTarget,
+    /// Start a program directly (never through a shell), e.g. Chrome with a URL.
+    Launch {
+        program: String,
+        #[serde(default)]
+        args: Vec<String>,
+    },
 }
 
 fn one() -> u32 {
@@ -330,6 +336,12 @@ impl Executor {
             }
             Action::FocusTarget => {
                 platform::focus_target();
+            }
+            Action::Launch { program, args } => {
+                std::process::Command::new(program)
+                    .args(args)
+                    .spawn()
+                    .map_err(|e| format!("{program}: {e}"))?;
             }
         }
         Ok(json!({ "ms": t0.elapsed().as_secs_f64() * 1000.0 }))

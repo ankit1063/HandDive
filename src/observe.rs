@@ -34,6 +34,42 @@ pub struct Frame {
     pub encode_ms: f64,
 }
 
+/// A tiny grey thumbnail (32x18) used to tell whether the screen changed.
+pub fn fingerprint(img: &image::RgbaImage) -> Vec<u8> {
+    let (w, h) = (img.width().max(1), img.height().max(1));
+    let (gw, gh) = (32u32, 18u32);
+    let mut out = Vec::with_capacity((gw * gh) as usize);
+    for gy in 0..gh {
+        for gx in 0..gw {
+            let mut sum = 0u32;
+            let mut n = 0u32;
+            for k in 0..4 {
+                for j in 0..4 {
+                    let x = ((gx * 4 + j) * w / (gw * 4)).min(w - 1);
+                    let y = ((gy * 4 + k) * h / (gh * 4)).min(h - 1);
+                    let p = img.get_pixel(x, y).0;
+                    sum += (p[0] as u32 * 3 + p[1] as u32 * 6 + p[2] as u32) / 10;
+                    n += 1;
+                }
+            }
+            out.push((sum / n) as u8);
+        }
+    }
+    out
+}
+
+/// Fraction of thumbnail cells that changed noticeably (0..1).
+pub fn changed(a: &[u8], b: &[u8]) -> f32 {
+    if a.len() != b.len() || a.is_empty() {
+        return 1.0;
+    }
+    a.iter()
+        .zip(b)
+        .filter(|(x, y)| x.abs_diff(**y) > 10)
+        .count() as f32
+        / a.len() as f32
+}
+
 /// Capture the primary display and encode it as a JPEG at most `max_w` wide.
 pub fn capture(max_w: u32, quality: u8) -> Result<Frame, String> {
     let t0 = Instant::now();

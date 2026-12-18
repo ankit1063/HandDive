@@ -2,6 +2,7 @@
 //! Classification is geometric (finger extension + pinch distance), so it
 //! costs microseconds and needs no second network.
 
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Instant;
 
 /// One landmark in normalized camera coordinates (0..1, not mirrored).
@@ -21,6 +22,8 @@ pub enum Pose {
     ThumbUp,
     ThumbDown,
     Rock,
+    /// Index finger only.
+    Point,
     Other,
 }
 
@@ -29,6 +32,7 @@ pub enum Intent {
     /// Cursor target, 0..1 of the screen.
     Move(f32, f32),
     Click,
+    DoubleClick,
     RightClick,
     DragStart,
     DragEnd,
@@ -44,8 +48,27 @@ pub enum Intent {
 const PINCH_ON: f32 = 0.30;
 const PINCH_OFF: f32 = 0.42;
 const DRAG_AFTER_S: f32 = 0.38;
-/// Active zone of the mirrored camera frame that maps onto the whole screen.
-const ZONE: (f32, f32, f32, f32) = (0.15, 0.85, 0.15, 0.80);
+/// Active zones of the mirrored camera frame that map onto the whole screen.
+/// A smaller zone means a smaller hand movement crosses the whole screen.
+const ZONES: [(f32, f32, f32, f32); 3] = [
+    (0.15, 0.85, 0.15, 0.80), // normal
+    (0.25, 0.75, 0.22, 0.68), // wide reach (default)
+    (0.32, 0.68, 0.28, 0.60), // max reach: small wrist moves
+];
+pub const RANGE_NAMES: [&str; 3] = ["Normal", "Wide", "Max"];
+static RANGE: AtomicU8 = AtomicU8::new(1);
+
+pub fn range() -> usize {
+    RANGE.load(Ordering::Relaxed) as usize % ZONES.len()
+}
+
+pub fn set_range(r: usize) {
+    RANGE.store((r % ZONES.len()) as u8, Ordering::Relaxed);
+}
+
+fn zone() -> (f32, f32, f32, f32) {
+    ZONES[range()]
+}
 
 fn d(a: Pt, b: Pt) -> f32 {
     ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt()
@@ -69,6 +92,7 @@ pub fn classify(h: &Hand) -> Pose {
         (true, true, true, true) => Pose::Open,
         (true, true, false, false) => Pose::Victory,
         (true, false, false, true) => Pose::Rock,
+        (true, false, false, false) => Pose::Point,
         (false, false, false, false) if thumb_out => {
             // Thumb tip above / below the knuckles (image y grows downward).
             if h[4].y < h[5].y - 0.3 * scale {
@@ -138,6 +162,7 @@ pub struct Engine {
     pinch_frames: u32,
     last_click: f32,
     middle: bool,
+    ring: bool,
     scroll_y: Option<f32>,
     hold: (Pose, f32, bool),
     start: Instant,
@@ -160,6 +185,7 @@ impl Engine {
             pinch_frames: 0,
             last_click: -1.0,
             middle: false,
+            ring: false,
             scroll_y: None,
             hold: (Pose::Other, 0.0, false),
             start: Instant::now(),
@@ -188,6 +214,7 @@ impl Engine {
             }
             self.pinch = None;
             self.middle = false;
+            self.ring = false;
             self.scroll_y = None;
             self.hold = (Pose::Other, t, false);
             self.fx.reset();
@@ -198,16 +225,19 @@ impl Engine {
         let scale = d(h[0], h[9]).max(1e-4);
         let pinch_i = d(h[4], h[8]) / scale;
         let pinch_m = d(h[4], h[12]) / scale;
+        let pinch_r = d(h[4], h[16]) / scale;
+        let zone = zone();
 
         // Palm centre: stays still while the fingers pinch. Mirror x for a selfie view.
         let px = 1.0 - (h[0].x + h[5].x + h[9].x + h[17].x) / 4.0;
         let py = (h[0].y + h[5].y + h[9].y + h[17].y) / 4.0;
-        let sx = ((px - ZONE.0) / (ZONE.1 - ZONE.0)).clamp(0.0, 1.0);
-        let sy = ((py - ZONE.2) / (ZONE.3 - ZONE.2)).clamp(0.0, 1.0);
+        let sx = ((px - zone.0) / (zone.1 - zone.0)).clamp(0.0, 1.0);
+        let sy = ((py - zone.2) / (zone.3 - zone.2)).clamp(0.0, 1.0);
         // A hand at the very edge of the frame (an arm, a hand resting on the desk)
         // is not steering: ignore it instead of pinning the cursor to a corner.
-        let m = 0.04;
-        let inside = px > ZONE.0 - m && px < ZONE.1 + m && py > ZONE.2 - m && py < ZONE.3 + m;
+        // Anything between the zone and that border still steers (clamped), so
+        // the reach is the whole frame, not just the zone.
+        let inside = px > 0.04 && px < 0.96 && py > 0.04 && py < 0.97;
         if !inside {
             self.pinch = None;
             self.pinch_frames = 0;
@@ -273,6 +303,13 @@ impl Engine {
         } else if self.middle && pinch_m > PINCH_OFF {
             self.middle = false;
         }
+        // Thumb + ring finger: double click.
+        if self.pinch.is_none() && !self.middle && !self.ring && pinch_r < PINCH_ON {
+            self.ring = true;
+            out.push(Intent::DoubleClick);
+        } else if self.ring && pinch_r > PINCH_OFF {
+            self.ring = false;
+        }
         Some(pose)
     }
 
@@ -333,10 +370,8 @@ const OPEN: [(f32, f32); 21] = [
 pub fn hand(cx: f32, cy: f32, pinch: bool, curl: &[usize]) -> Hand {
     let s = 0.2;
     // zone coordinates -> mirrored camera coordinates of the palm centre
-    let (cx, cy) = (
-        ZONE.0 + cx * (ZONE.1 - ZONE.0),
-        ZONE.2 + cy * (ZONE.3 - ZONE.2),
-    );
+    let z = zone();
+    let (cx, cy) = (z.0 + cx * (z.1 - z.0), z.2 + cy * (z.3 - z.2));
     let mut pts = OPEN;
     if pinch {
         pts[8] = (pts[4].0 + 0.03, pts[4].1 - 0.02);
@@ -403,6 +438,41 @@ mod tests {
         }
         e.step(Some(&hand(0.5, 0.5, false, &[])), t + 0.033, &mut out);
         assert!(out.contains(&Intent::DragStart) && out.contains(&Intent::DragEnd));
+    }
+
+    #[test]
+    fn ring_pinch_double_clicks() {
+        let mut e = Engine::new();
+        let mut out = vec![];
+        let mut h = hand(0.5, 0.5, false, &[]);
+        for k in 0..5 {
+            e.step(Some(&h), k as f32 * 0.033, &mut out);
+        }
+        h[16] = Pt {
+            x: h[4].x + 0.004,
+            y: h[4].y + 0.004,
+        };
+        e.step(Some(&h), 0.2, &mut out);
+        assert!(out.contains(&Intent::DoubleClick));
+        assert!(!out.contains(&Intent::Click));
+    }
+
+    #[test]
+    fn wider_range_reaches_corners_sooner() {
+        set_range(2);
+        let mut e = Engine::new();
+        let mut out = vec![];
+        // A palm at 0.62 of the frame (mirrored) is past the max zone's edge.
+        let mut h = hand(0.5, 0.5, false, &[]);
+        let dx = 0.30;
+        for p in h.iter_mut() {
+            p.x -= dx;
+        }
+        for k in 0..10 {
+            e.step(Some(&h), k as f32 * 0.033, &mut out);
+        }
+        set_range(1);
+        assert!(e.cursor.0 > 0.95, "cursor {:?}", e.cursor);
     }
 
     #[test]

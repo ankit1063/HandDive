@@ -23,6 +23,16 @@ static TARGET_TITLE: Mutex<String> = Mutex::new(String::new());
 static STOPPED_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 static STOP_EPOCH: AtomicU64 = AtomicU64::new(0);
 static TRACKING: AtomicBool = AtomicBool::new(false);
+static HAND_MOVE_MS: AtomicU64 = AtomicU64::new(0);
+
+/// The hand tracker moved the cursor just now (so a cursor jump is not "you").
+pub fn note_hand_move() {
+    HAND_MOVE_MS.store(now_ms(), Ordering::Relaxed);
+}
+
+pub fn hand_moved_within(ms: u64) -> bool {
+    now_ms().saturating_sub(HAND_MOVE_MS.load(Ordering::Relaxed)) < ms
+}
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -123,6 +133,16 @@ pub fn place_window(h: isize, x: i32, y: i32, w: i32, ht: i32, topmost: bool) {
 
 pub fn focus_window(h: isize) -> bool {
     imp::focus(h)
+}
+
+/// See-through window: `alpha` 255 = solid, lower shows what is behind it.
+pub fn set_opacity(h: isize, alpha: u8) {
+    imp::set_opacity(h, alpha)
+}
+
+/// Keep a window above the others (without moving it).
+pub fn set_topmost(h: isize, on: bool) {
+    imp::set_topmost(h, on)
 }
 
 /// Working set of another process (e.g. the llama.cpp sidecar), in MB.
@@ -300,6 +320,39 @@ mod imp {
         }
     }
 
+    pub fn set_opacity(h: isize, alpha: u8) {
+        use windows::Win32::Foundation::COLORREF;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetWindowLongPtrW, LWA_ALPHA, SetLayeredWindowAttributes,
+            SetWindowLongPtrW, WS_EX_LAYERED,
+        };
+        unsafe {
+            let w = hwnd(h);
+            let ex = GetWindowLongPtrW(w, GWL_EXSTYLE);
+            if ex & WS_EX_LAYERED.0 as isize == 0 {
+                SetWindowLongPtrW(w, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
+            }
+            let _ = SetLayeredWindowAttributes(w, COLORREF(0), alpha, LWA_ALPHA);
+        }
+    }
+
+    pub fn set_topmost(h: isize, on: bool) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+        };
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd(h),
+                Some(if on { HWND_TOPMOST } else { HWND_NOTOPMOST }),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
     pub fn process_memory(pid: u32) -> Option<u64> {
         use windows::Win32::Foundation::CloseHandle;
         use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
@@ -339,4 +392,6 @@ mod imp {
         None
     }
     pub fn place_window(_: isize, _: i32, _: i32, _: i32, _: i32, _: bool) {}
+    pub fn set_opacity(_: isize, _: u8) {}
+    pub fn set_topmost(_: isize, _: bool) {}
 }
