@@ -656,6 +656,33 @@ impl Brain {
         Ok((text, t))
     }
 
+    /// Think first: a short private plan for a multi-step task (LFM3-1.7B),
+    /// passed to every planning step after it.
+    pub fn reason(
+        &self,
+        said: &str,
+        title: &str,
+        elements: &str,
+    ) -> Result<(String, Timing), String> {
+        self.ensure_mind()?;
+        let (v, t) = self.chat(
+            &self.mind,
+            json!({
+                "messages": [
+                    { "role": "system", "content": "You plan computer tasks. Think about what the user wants and what is on screen, then write a numbered plan of at most 4 short steps. Prefer opening apps or sites directly, then clicking elements by name. No other text." },
+                    { "role": "user", "content": format!("Task: {said}\nActive window: {title}\nOn screen:\n{elements}") }
+                ],
+                "temperature": 0, "max_tokens": 110
+            }),
+        )?;
+        let text = v["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        Ok((text, t))
+    }
+
     /// One text planning step (LFM3-1.7B): answer, open, act, or ask to look.
     pub fn think(
         &self,

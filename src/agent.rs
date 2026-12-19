@@ -283,7 +283,7 @@ pub fn two_sentences(t: &str) -> String {
 pub fn single_click(goal: &str) -> bool {
     let t = goal.trim().to_lowercase();
     let n = t.split_whitespace().count();
-    n <= 6
+    n <= 12
         && [
             "click ",
             "tap ",
@@ -296,6 +296,89 @@ pub fn single_click(goal: &str) -> bool {
         .any(|p| t.starts_with(p))
         && !t.contains(" and ")
         && !t.contains(" then ")
+}
+
+/// Worth a plan first: several actions in one request.
+pub fn multi_step(goal: &str) -> bool {
+    let t = goal.to_lowercase();
+    !single_click(goal)
+        && (t.contains(" and ") || t.contains(" then ") || t.matches(", ").count() >= 1)
+}
+
+/// "open the first result" / "click the second video": which one (0-based).
+pub fn ordinal_result(goal: &str) -> Option<usize> {
+    let t = goal.to_lowercase();
+    if !["result", "link", "video", "search result"]
+        .iter()
+        .any(|w| t.contains(w))
+    {
+        return None;
+    }
+    [
+        ("first", 0),
+        ("top", 0),
+        ("1st", 0),
+        ("second", 1),
+        ("2nd", 1),
+        ("third", 2),
+        ("3rd", 2),
+    ]
+    .iter()
+    .find(|(w, _)| t.contains(&format!("{w} ")))
+    .map(|(_, n)| *n)
+}
+
+/// The nth real result link on a results page: links with a real title,
+/// below the page header, not the site's own menus.
+pub fn pick_result(els: &[Element], n: usize, screen_h: u32) -> Option<usize> {
+    const SKIP: &[&str] = &[
+        "about this result",
+        "google",
+        "images",
+        "videos",
+        "news",
+        "shopping",
+        "sign in",
+        "settings",
+        "tools",
+        "all",
+        "maps",
+        "more",
+        "feedback",
+        "next",
+        "home",
+        "shorts",
+        "subscriptions",
+        "search",
+        "filters",
+        "clear",
+        "voice",
+        "people also ask",
+    ];
+    let links: Vec<&Element> = els
+        .iter()
+        .filter(|e| e.role == "link" && e.label.chars().count() >= 12)
+        .filter(|e| e.label.split_whitespace().count() >= 3)
+        .filter(|e| e.y as f32 > screen_h as f32 * 0.22)
+        .filter(|e| {
+            let l = e.label.to_lowercase();
+            !SKIP
+                .iter()
+                .any(|s| l == *s || (l.starts_with(&format!("{s} ")) && l.len() < 24))
+                && !l.ends_with("- google search")
+                && !l.contains("filter")
+                && !l.contains("selected")
+        })
+        .collect();
+    // Organic results carry their address ("https://site \u{203a} path"): those first.
+    let organic: Vec<&Element> = links
+        .iter()
+        .copied()
+        .filter(|e| e.label.contains("http") || e.label.contains(" \u{203a} "))
+        .collect();
+    let mut pool = if organic.len() > n { organic } else { links };
+    pool.sort_by_key(|e| (e.y / 20, e.x));
+    pool.get(n).map(|e| e.id)
 }
 
 /// A short text view of the screen for laya-cua (trained on <= 1,800 chars).
@@ -395,8 +478,93 @@ fn preview(a: &Action, els: &[Element], how: &str) -> bool {
 }
 
 fn finish(host: &dyn Host, kind: &'static str, spoken: &str, log: String) {
+    remember(format!("HandDive: {spoken}"));
     host.event(Event::Log(kind, log));
     speech::say(spoken);
+}
+
+/// The last few exchanges, voice or typed, so a follow-up ("now open the
+/// second one") keeps its context.
+static RECENT: std::sync::Mutex<std::collections::VecDeque<String>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+pub fn remember(line: String) {
+    let mut r = RECENT.lock().unwrap();
+    if r.len() >= 8 {
+        r.pop_front();
+    }
+    r.push_back(line);
+}
+
+fn recent() -> String {
+    let r = RECENT.lock().unwrap();
+    if r.is_empty() {
+        "(none)".into()
+    } else {
+        r.iter().cloned().collect::<Vec<_>>().join("\n")
+    }
+}
+
+/// Delta watching: the last observation, reused when neither the window nor
+/// the pixels changed, so the UI tree walk and OCR only run on real change.
+static OBS: std::sync::Mutex<Option<(isize, Vec<u8>, observe::Tree)>> = std::sync::Mutex::new(None);
+
+fn observe_window(frame: &observe::Frame, fp: &[u8]) -> (observe::Tree, bool) {
+    let hwnd = platform::target();
+    if let Some((h, f, t)) = OBS.lock().unwrap().as_ref() {
+        if *h == hwnd && observe::changed(f, fp) < 0.002 {
+            return (t.clone(), true);
+        }
+    }
+    let mut tree = observe::elements(hwnd, 400, 150);
+    if tree.elements.len() < 25 {
+        // Chromium-based apps build their accessibility tree on the first
+        // query; give it a moment and read again.
+        std::thread::sleep(Duration::from_millis(400));
+        tree = observe::elements(hwnd, 400, 150);
+    }
+    if tree.elements.len() < 8 {
+        if let Ok((lines, _)) = observe::ocr(&frame.full, tree.elements.len() + 1, 80) {
+            tree.elements.extend(lines);
+        }
+    }
+    *OBS.lock().unwrap() = Some((hwnd, fp.to_vec(), tree.clone()));
+    (tree, false)
+}
+
+/// "open YouTube and search for lofi": the search belongs to the site just
+/// opened, not to Google.
+fn in_site(first: &str, rest: &str) -> String {
+    let f = first.to_lowercase();
+    let r = rest
+        .trim_end_matches(" in the search box")
+        .trim_end_matches(" in the search bar")
+        .trim_end_matches(" there");
+    let q = r
+        .strip_prefix("search for ")
+        .or_else(|| r.strip_prefix("search "));
+    for site in ["youtube", "amazon", "github", "wikipedia"] {
+        if f.contains(site) {
+            if let Some(q) = q {
+                return format!("search {site} for {q}");
+            }
+        }
+    }
+    r.to_string()
+}
+
+/// "open chrome and search for rust jobs on linkedin": the first part is
+/// instant, so it runs at once while the rest is planned.
+fn quick_prefix(goal: &str) -> Option<(String, String)> {
+    let g = goal.trim().trim_end_matches(['.', '!', '?']);
+    for sep in [", and then ", " and then ", ", then ", " then ", " and "] {
+        if let Some((a, b)) = g.split_once(sep) {
+            if launch::parse(a).is_some() && !b.trim().is_empty() {
+                return Some((a.trim().to_string(), in_site(a, b.trim())));
+            }
+        }
+    }
+    None
 }
 
 /// Ava's face follows what happens (no-op when she is hidden).
@@ -629,8 +797,9 @@ fn split_steps(goal: &str) -> Option<Vec<String>> {
                     || launch::new_folder(s).is_some()
                     || sysinfo::parse(s).is_some()
             };
-            if quickish(a) && quickish(b) {
-                return Some(vec![a.trim().to_string(), b.trim().to_string()]);
+            let b = in_site(a, b.trim());
+            if quickish(a) && quickish(&b) {
+                return Some(vec![a.trim().to_string(), b]);
             }
         }
     }
@@ -645,6 +814,7 @@ pub fn run(
     host: &dyn Host,
 ) -> Result<(), String> {
     let t0 = Instant::now();
+    remember(format!("User: {goal}"));
     let low = goal.trim().to_lowercase();
     if ["hi", "hello", "hey"].iter().any(|w| {
         low == *w || low.starts_with(&format!("{w} ")) || low.starts_with(&format!("{w},"))
@@ -662,6 +832,21 @@ pub fn run(
         }
         return Ok(());
     }
+    // Barge-in friendly: an instant first part runs now, the rest is planned.
+    let rest;
+    let goal = match quick_prefix(goal) {
+        Some((first, more)) => {
+            if let Some(r) = quick(&first, exec, host, t0) {
+                if !r? {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(1200));
+            }
+            rest = more;
+            rest.as_str()
+        }
+        None => goal,
+    };
     if let Some(r) = quick(goal, exec, host, t0) {
         return r.map(|_| ());
     }
@@ -683,6 +868,8 @@ pub fn run(
     let epoch = platform::stop_epoch();
     let (mut history, mut laya_hist): (Vec<String>, Vec<Value>) = (vec![], vec![]);
     let mut look: Option<String> = None;
+    let mut plan = String::new();
+    let mut result_wait = 0;
     // Reliability: fresh frame after every step, "did it change?", "is the
     // window still the one we planned on?", and "did you take the mouse?".
     let mut prev_fp: Option<Vec<u8>> = None;
@@ -722,24 +909,46 @@ pub fn run(
                 still = 0;
             }
         }
-        prev_fp = Some(fp);
         let planned_on = platform::target();
-        let mut tree = observe::elements(platform::target(), 400, 150);
-        if tree.elements.len() < 25 {
-            // Chromium-based apps build their accessibility tree on the first
-            // query; give it a moment and read again.
-            std::thread::sleep(Duration::from_millis(400));
-            tree = observe::elements(platform::target(), 400, 150);
-        }
-        if tree.elements.len() < 8 {
-            if let Ok((lines, _)) = observe::ocr(&frame.full, tree.elements.len() + 1, 80) {
-                tree.elements.extend(lines);
-            }
-        }
+        let (tree, reused) = observe_window(&frame, &fp);
+        prev_fp = Some(fp);
+        let _ = reused;
         let title = platform::target_title();
         let mut action = None;
         let mut how = String::new();
+        // "open the first result": wait for the results to load (up to ~3 s), then pick.
+        if history.is_empty() && !question && result_wait < 4 {
+            if let Some(n) = ordinal_result(goal) {
+                if pick_result(&tree.elements, n, frame.height).is_none() {
+                    result_wait += 1;
+                    *OBS.lock().unwrap() = None;
+                    std::thread::sleep(Duration::from_millis(800));
+                    continue;
+                }
+            }
+        }
         if history.is_empty() && !question {
+            if let Some(id) =
+                ordinal_result(goal).and_then(|n| pick_result(&tree.elements, n, frame.height))
+            {
+                let a = Action::ClickElement { id };
+                if preview(&a, &tree.elements, "results")
+                    && perform(exec, host, &a, &tree.elements)?
+                {
+                    feel("done");
+                    finish(
+                        host,
+                        "done",
+                        "Opened it.",
+                        format!(
+                            "{} \u{b7} picked the result, {} ms",
+                            describe(&a, &tree.elements),
+                            t0.elapsed().as_millis()
+                        ),
+                    );
+                }
+                return Ok(());
+            }
             if let Some(id) = lexical(goal, &tree.elements) {
                 let a = Action::ClickElement { id };
                 if perform(exec, host, &a, &tree.elements)? {
@@ -753,6 +962,29 @@ pub fn run(
                     ));
                 }
                 return Ok(());
+            }
+        }
+        // Think first: one short plan for a multi-step task, reused by every step.
+        if history.is_empty() && plan.is_empty() && mind && !question && multi_step(goal) {
+            let list = element_list(&tree.elements, frame.width, frame.height);
+            if let Ok((p, t)) = brain.reason(goal, &title, &list) {
+                // Keep the numbered steps only (small models add notes).
+                let p: String = p
+                    .lines()
+                    .filter(|l| {
+                        l.trim_start()
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_digit())
+                    })
+                    .take(4)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                host.event(Event::Log(
+                    "plan",
+                    format!("{} \u{b7} {} ms", p.replace('\n', "  "), t.total_ms as u64),
+                ));
+                plan = p;
             }
         }
         // laya-cua: what kind of step comes next, and are we done already?
@@ -804,7 +1036,12 @@ pub fn run(
         let list = element_list(&tree.elements, frame.width, frame.height);
         // LFM3-1.7B, the brain: answer, open something, or act on the element list.
         if action.is_none() && mind && look.is_none() {
-            match brain.think(goal, &title, &list, &hint, &history, question) {
+            let context = format!(
+                "{hint}\nPlan: {}\nRecent conversation:\n{}",
+                if plan.is_empty() { "(none)" } else { &plan },
+                recent()
+            );
+            match brain.think(goal, &title, &list, &context, &history, question) {
                 Ok((call, t)) => {
                     host.event(Event::Model(t.clone()));
                     let s = |k: &str| call.args[k].as_str().unwrap_or_default().to_string();
@@ -1013,6 +1250,45 @@ mod tests {
     }
 
     #[test]
+    fn searches_stay_on_the_site() {
+        let (a, b) =
+            quick_prefix("open youtube and then search for lofi music in the search box").unwrap();
+        assert_eq!(a, "open youtube");
+        assert_eq!(b, "search youtube for lofi music");
+    }
+
+    #[test]
+    fn picks_the_first_real_result() {
+        let el = |id, role: &str, label: &str, y| Element {
+            id,
+            label: label.into(),
+            role: role.into(),
+            kind: "click".into(),
+            x: 100,
+            y,
+            w: 300,
+            h: 20,
+        };
+        let els = [
+            el(1, "link", "Images", 120),
+            el(2, "link", "rust books - Google Search", 40),
+            el(3, "link", "The Rust Programming Language - the book", 400),
+            el(4, "link", "About this result", 410),
+            el(5, "link", "Rust in Action by Tim McNamara", 520),
+            el(
+                6,
+                "link",
+                "The Rust Book Rust Documentation https://doc.rust-lang.org \u{203a} book",
+                900,
+            ),
+        ];
+        assert_eq!(ordinal_result("open the first result"), Some(0));
+        assert_eq!(pick_result(&els, 0, 1080), Some(6));
+        assert_eq!(pick_result(&els, 1, 1080), Some(5));
+        assert_eq!(ordinal_result("open youtube"), None);
+    }
+
+    #[test]
     fn short_answers() {
         assert_eq!(two_sentences("One. Two. Three."), "One. Two.");
         assert_eq!(two_sentences("Just one"), "Just one");
@@ -1021,6 +1297,13 @@ mod tests {
     #[test]
     fn one_click_goals() {
         assert!(single_click("Click the Images link."));
+        assert!(single_click(
+            "click on the Images link at the top right corner"
+        ));
+        assert!(multi_step("search for cats and open the first video"));
+        assert!(!multi_step(
+            "click on the Images link at the top right corner"
+        ));
         assert!(!single_click("click images and then open the first one"));
         assert!(!single_click("open youtube"));
     }

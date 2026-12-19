@@ -145,6 +145,23 @@ fn main() {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
         }
+        "elements" => {
+            // What the agent reads from the window in front (for debugging plans).
+            platform::start_watchers();
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let t = observe::elements(platform::target(), 600, 250);
+            println!(
+                "{} ({} elements)",
+                platform::target_title(),
+                t.elements.len()
+            );
+            for e in &t.elements {
+                println!(
+                    "#{} {} {} @{},{} {}x{} {:?}",
+                    e.id, e.role, e.kind, e.x, e.y, e.w, e.h, e.label
+                );
+            }
+        }
         "overlay-test" => {
             // Each reticle state for 3 s, with a ring and a caption (for checking the overlay).
             overlay::start();

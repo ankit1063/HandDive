@@ -245,6 +245,23 @@ HandDive reticle set:
 
 `handdive overlay-test` shows each reticle for a few seconds.
 
+## Thinking, context and barge-in
+
+- **Think first.** For a request with several actions ("search for X, and then open the first result"),
+  LFM3-1.7B first writes a short numbered plan (shown in the log as `plan`), and every step after that
+  plans against it. Single actions skip this, so they stay fast.
+- **One conversation.** The last few exchanges, spoken to Ava, said with the fist or typed, go to the
+  brain with every step, so follow-ups keep their context. **Ctrl+Shift+Space** from any app brings
+  HandDive forward to type a command or a correction.
+- **Barge-in.** Start talking again (fist, or talk over Ava) and the running task stops and is re-planned
+  from what you say now. An instant first part ("open YouTube and ...") runs at once while the rest is
+  planned, and a search after it stays on that site.
+- **Results.** "Open the first / second result" picks the real result links (organic results first, not
+  filters or menus), after waiting for the page to load.
+- **Delta watching.** When neither the window nor the pixels changed since the last look, the UI tree
+  walk and OCR are skipped and the last reading is reused.
+- `handdive elements` prints what the agent reads from the window in front, for debugging plans.
+
 ## Quick start (Windows 10/11)
 
 ```powershell

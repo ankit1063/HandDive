@@ -106,6 +106,7 @@ pub fn capture(max_w: u32, quality: u8) -> Result<Frame, String> {
     })
 }
 
+#[derive(Clone, Default)]
 pub struct Tree {
     pub elements: Vec<Element>,
     /// Visible static text, for the planner's and laya's page text.

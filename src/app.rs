@@ -527,6 +527,13 @@ fn audio_worker() {
     let mut rec: Option<(voice::Recording, Instant)> = None;
     for start in s.talk_rx.iter() {
         if start && rec.is_none() {
+            // Barge-in: talking again cancels what is running; it is re-planned
+            // from what you say now.
+            if s.busy.load(Ordering::Relaxed) {
+                s.cancel.store(true, Ordering::Relaxed);
+                platform::trigger_stop(300);
+                log("note", "Stopped the last task to listen to you");
+            }
             // Warm the models while you talk.
             speech::hush();
             std::thread::spawn(|| {
@@ -1154,6 +1161,7 @@ fn setup(st: &mut State, waker: Waker) {
     spawn("audio", audio_worker);
     spawn("agent", agent_worker);
     spawn("snap", snap_worker);
+    spawn("hotkey", platform::typing_hotkey);
     crate::overlay::start();
     // Elements under your hand, for the magnetic snap (only while a hand is in view).
     spawn("uia", || {
