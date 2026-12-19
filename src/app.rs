@@ -17,7 +17,7 @@ use crate::camera::{self, Mailbox};
 use crate::gestures::{Engine, Hand, Intent, Pose};
 use crate::hands::{self, Tracker};
 use crate::input::{Action, Executor, MouseButton};
-use crate::{gestures, laya, platform, snap, speech, voice};
+use crate::{ava, gestures, laya, platform, snap, speech, voice};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use rune::tok::{self, type_};
 use rune::{
@@ -46,6 +46,8 @@ enum Msg {
     Listening(bool),
     Gesture(String),
     Mood,
+    /// Re-apply glass / on-top (after Ava closes).
+    Restyle,
 }
 
 struct Shared {
@@ -479,9 +481,13 @@ fn audio_worker() {
     }
 }
 
+/// One command at a time, whether it came from the fist, the text box or Ava.
+static AGENT: Mutex<()> = Mutex::new(());
+
 fn agent_worker() {
     let s = shared();
     for goal in s.jobs_rx.iter() {
+        let _one = AGENT.lock().unwrap();
         s.cancel.store(false, Ordering::Relaxed);
         s.busy.store(true, Ordering::Relaxed);
         log("you", goal.clone());
@@ -496,6 +502,145 @@ fn agent_worker() {
         }
         s.busy.store(false, Ordering::Relaxed);
     }
+}
+
+/// A turn Ava heard (her mic + VAD): hear it with LFM3-Omni, run it through
+/// the agent, and hand back what to say so she speaks it with lip-sync.
+fn ava_turn(pcm: &[f32]) -> String {
+    let s = shared();
+    if pcm.len() < 16_000 / 3 {
+        return String::new();
+    }
+    let text = match s.brain.transcribe(pcm) {
+        Ok((t, timing)) if !t.trim().is_empty() => {
+            s.metrics.lock().unwrap().ttft = format!("ASR {:.0} ms", timing.total_ms);
+            t
+        }
+        Ok(_) => return String::new(),
+        Err(e) => {
+            log("note", format!("Ava speech: {e}"));
+            return "Sorry, I could not hear that.".into();
+        }
+    };
+    let _one = AGENT.lock().unwrap();
+    s.cancel.store(false, Ordering::Relaxed);
+    s.busy.store(true, Ordering::Relaxed);
+    log("you", format!("(to Ava) {text}"));
+    speech::begin_capture();
+    let r = agent::run(
+        &text,
+        &s.exec,
+        &s.brain,
+        s.laya.load(Ordering::Relaxed),
+        &UiHost,
+    );
+    let mut said = speech::end_capture();
+    s.busy.store(false, Ordering::Relaxed);
+    if let Err(e) = r {
+        log("note", e.clone());
+        if said.is_empty() && e != "stopped" {
+            said.push("Sorry, that did not work.".into());
+        }
+    }
+    if said.is_empty() && !ava::aborted() {
+        said.push("Done.".into());
+    }
+    said.join(" ")
+}
+
+/// Height of Ava's panel at the top of the HandDive window (logical px).
+const AVA_H: f32 = 330.0;
+/// Height of the Chrome app window's own title bar, hidden above the panel.
+const AVA_TITLEBAR: f32 = 32.0;
+/// Ava's window handle once it lives inside ours (0 = not shown).
+static AVA_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+fn ava_shown() -> bool {
+    AVA_HWND.load(Ordering::Relaxed) != 0
+}
+
+fn close_ava() {
+    let h = AVA_HWND.swap(0, Ordering::Relaxed);
+    if h != 0 {
+        platform::close_window(h);
+        post(Msg::Restyle);
+    }
+    if let Some(w) = shared().waker.get() {
+        w();
+    }
+}
+
+fn open_ava() {
+    if ava_shown() {
+        return close_ava();
+    }
+    std::thread::spawn(|| {
+        if !ava::installed() {
+            log("done", "Fetching Ava (3D avatar, ~45 MB, one time)");
+            if let Err(e) = ava::install(&|l| log("done", l)) {
+                return log("note", format!("Ava: {e}"));
+            }
+        }
+        if let Err(e) = ava::serve(ava_turn) {
+            return log("note", e);
+        }
+        if let Err(e) = ava::open() {
+            return log("note", format!("Ava: {e}"));
+        }
+        // Warm the ears and brain while her page loads.
+        let _ = shared().brain.ensure();
+        if Brain::mind_installed() {
+            let _ = shared().brain.ensure_mind();
+        }
+        // Bring her inside the HandDive window, in the panel at the top.
+        let Some(me) = platform::find_window_titled(platform::DOCK_TITLE) else {
+            return;
+        };
+        let mut child = None;
+        for _ in 0..80 {
+            if let Some(h) = platform::find_window_titled(ava::TITLE) {
+                child = Some(h);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let Some(child) = child else {
+            return log("note", "Ava's window did not appear");
+        };
+        platform::embed(child, me);
+        AVA_HWND.store(child, Ordering::Relaxed);
+        // A see-through window would make her a ghost: solid while she is shown.
+        platform::set_opacity(me, 255);
+        if let Some(w) = shared().waker.get() {
+            w();
+        }
+        log(
+            "done",
+            "Ava is here. Press Start talking once, then just talk",
+        );
+        // Keep her panel the width of the window, and notice if she is closed.
+        let mut last = (0, 0);
+        while AVA_HWND.load(Ordering::Relaxed) == child {
+            if !platform::is_window(child) {
+                AVA_HWND.store(0, Ordering::Relaxed);
+                break;
+            }
+            if let Some((w, _, scale)) = platform::client(me) {
+                // Chrome draws its own title bar inside the window: slide it
+                // up out of view so only Ava's page shows.
+                let bar = (AVA_TITLEBAR * scale) as i32;
+                let size = (w, (AVA_H * scale) as i32 + bar);
+                if size != last {
+                    platform::move_child(child, 0, -bar, size.0, size.1);
+                    last = size;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        if let Some(w) = shared().waker.get() {
+            w();
+        }
+    });
 }
 
 /// What a finger snap does, depending on the gesture shown just before it.
@@ -863,7 +1008,12 @@ const GLASS: [(u8, &str); 4] = [
 
 fn apply_window(glass: usize, pinned: bool) {
     if let Some(h) = platform::find_window_titled(platform::DOCK_TITLE) {
-        platform::set_opacity(h, GLASS[glass % GLASS.len()].0);
+        let alpha = if ava_shown() {
+            255
+        } else {
+            GLASS[glass % GLASS.len()].0
+        };
+        platform::set_opacity(h, alpha);
         platform::set_topmost(h, pinned);
     }
 }
@@ -928,6 +1078,9 @@ fn setup(st: &mut State, waker: Waker) {
     if crate::DEMO.get().is_some() {
         spawn("demo", demo_worker);
     }
+    if crate::WITH_AVA.load(Ordering::Relaxed) {
+        open_ava();
+    }
     if !Brain::installed() {
         log(
             "note",
@@ -960,6 +1113,7 @@ fn poll(st: &mut State, _: f64, _: &mut Tx) -> bool {
             Msg::Listening(on) => st.listening = on,
             Msg::Gesture(g) => st.gesture = g,
             Msg::Mood => {}
+            Msg::Restyle => apply_window(st.glass, st.pinned),
         }
     }
     let m = s.metrics.lock().unwrap().clone();
@@ -1123,8 +1277,22 @@ fn view(st: &State, _: &mut Cx<State>) -> El {
         },
     )
     .on_press(|st: &mut State| st.show_legend = !st.show_legend);
+    let ava_btn = button(
+        "ava",
+        if ava_shown() {
+            "Hide Ava"
+        } else {
+            "\u{1f469} Ava"
+        },
+        11.0,
+        rgb(6, 16, 24),
+        rgb(163, 91, 255),
+        26.0,
+    )
+    .on_press(|_: &mut State| open_ava());
     let window_row = row()
         .gap(6.0)
+        .child(ava_btn)
         .child(glass_btn)
         .child(pin_btn)
         .child(legend_btn);
@@ -1473,21 +1641,39 @@ fn view(st: &State, _: &mut Cx<State>) -> El {
         .child(metric("model", m.ttft.clone()))
         .child(metric("decode", m.decode.clone()));
 
-    col()
+    let main = col()
         .w_full()
-        .h_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
         .padding(14.0)
         .gap(10.0)
-        .fill(rgb(7, 9, 16))
         .child(header)
         .child(window_row)
         .child(pills)
         .child(toggles)
-        .child(face)
-        .child(stage)
+        // Ava (3D) replaces the small face when she is shown.
+        .child(if ava_shown() { el() } else { face })
+        // With Ava shown, the camera preview only takes room while it is on.
+        .child(if ava_shown() && !st.camera {
+            el()
+        } else {
+            stage
+        })
         .child(if st.show_legend { legend_grid } else { el() })
         .child(brain_box.grow(1.0).shrink().min_h(0.0))
-        .child(footer)
+        .child(footer);
+    // Ava's 3D window sits over this reserved strip at the top of the window.
+    col()
+        .w_full()
+        .h_full()
+        .fill(rgb(7, 9, 16))
+        .child(if ava_shown() {
+            el().key("ava-panel").w_full().h(AVA_H).fill(rgb(0, 0, 0))
+        } else {
+            el()
+        })
+        .child(main)
 }
 
 fn on_key(_: &mut State, k: &rune::KeyEvent, _: &mut Tx) -> bool {
@@ -1505,4 +1691,5 @@ pub fn run() {
     });
     shared().brain.stop();
     laya::stop();
+    close_ava();
 }

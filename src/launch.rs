@@ -49,7 +49,13 @@ fn edge() -> Option<PathBuf> {
 
 /// Open `url` in Chrome (or the default browser when Chrome is missing).
 pub fn browse(url: &str, extra: &[&str]) -> Action {
-    let mut args: Vec<String> = extra.iter().map(|s| s.to_string()).collect();
+    let mut args: Vec<String> = vec![];
+    // Optional: a separate Chrome profile for automation (HANDDIVE_CHROME_PROFILE=<folder>).
+    if let Ok(p) = std::env::var("HANDDIVE_CHROME_PROFILE") {
+        args.push(format!("--user-data-dir={p}"));
+        args.push("--no-first-run".into());
+    }
+    args.extend(extra.iter().map(|s| s.to_string()));
     match chrome() {
         Some(c) => {
             if !url.is_empty() {

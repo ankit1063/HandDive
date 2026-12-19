@@ -8,6 +8,7 @@
 
 mod agent;
 mod app;
+mod ava;
 mod avatar;
 mod bench;
 mod brain;
@@ -30,6 +31,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub static DRY_RUN: AtomicBool = AtomicBool::new(false);
 /// `--camera`: start the camera with the window.
 pub static AUTOSTART: AtomicBool = AtomicBool::new(false);
+/// `--ava`: open Ava, the 3D avatar, with the window.
+pub static WITH_AVA: AtomicBool = AtomicBool::new(false);
 /// `--demo <wav>`: scripted demo for the README video.
 pub static DEMO: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
@@ -53,6 +56,7 @@ COMMANDS:
 OPTIONS:
     --dry-run       Log actions instead of performing them
     --camera        Start the camera as soon as the window opens
+    --ava           Open Ava (3D talking avatar, hands-free voice) with the window
     --demo <wav>    Scripted demo (synthetic hand + recorded command)
     --iters <n>     Iterations for `bench` (default 50)
     --json <file>   Write `bench` results to a JSON file
@@ -103,6 +107,10 @@ fn main() {
     }
     AUTOSTART.store(
         args.iter().any(|a| a == "--camera"),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    WITH_AVA.store(
+        args.iter().any(|a| a == "--ava"),
         std::sync::atomic::Ordering::Relaxed,
     );
 
