@@ -555,6 +555,7 @@ fn audio_worker() {
             }
         } else if !start {
             let Some((r, t0)) = rec.take() else { continue };
+            TALK_END_MS.store(platform::now_ms(), Ordering::Relaxed);
             post(Msg::Listening(false));
             let samples = r.finish();
             if t0.elapsed() < Duration::from_millis(400) {
@@ -598,9 +599,18 @@ fn agent_worker() {
 
 /// A turn Ava heard (her mic + VAD): hear it with LFM3-Omni, run it through
 /// the agent, and hand back what to say so she speaks it with lip-sync.
+/// When the fist recording last ended (Ava's mic hears you too: ignore it then).
+static TALK_END_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn ava_turn(pcm: &[f32], say: &(dyn Fn(String) + Sync)) {
     let s = shared();
     if pcm.len() < 16_000 / 3 {
+        return;
+    }
+    // One conversation, one voice: while you hold the fist HandDive is already
+    // listening, so what Ava's own mic caught is the same sentence. Skip it.
+    let since = platform::now_ms().saturating_sub(TALK_END_MS.load(Ordering::Relaxed));
+    if s.listening.load(Ordering::Relaxed) || since < 2500 {
         return;
     }
     agent::feel("thinking");
@@ -667,6 +677,7 @@ fn ava_shown() -> bool {
 }
 
 fn close_ava() {
+    speech::set_route(None);
     let h = AVA_HWND.swap(0, Ordering::Relaxed);
     if h != 0 {
         platform::close_window(h);
@@ -716,6 +727,8 @@ fn open_ava() {
         };
         platform::embed(child, me);
         AVA_HWND.store(child, Ordering::Relaxed);
+        // From now on every reply, also to the fist, is spoken by Ava.
+        speech::set_route(Some(ava::speak));
         // A see-through window would make her a ghost: solid while she is shown.
         platform::set_opacity(me, 255);
         if let Some(w) = shared().waker.get() {
@@ -723,13 +736,14 @@ fn open_ava() {
         }
         log(
             "done",
-            "Ava is here. Press Start talking once, then just talk",
+            "Ava is here and listening: just talk, or hold a fist",
         );
         // Keep her panel the width of the window, and notice if she is closed.
         let mut last = (0, 0);
         while AVA_HWND.load(Ordering::Relaxed) == child {
             if !platform::is_window(child) {
                 AVA_HWND.store(0, Ordering::Relaxed);
+                speech::set_route(None);
                 break;
             }
             if let Some((w, _, scale)) = platform::client(me) {
@@ -1160,6 +1174,8 @@ fn setup(st: &mut State, waker: Waker) {
     spawn("hands", hands_worker);
     spawn("audio", audio_worker);
     spawn("agent", agent_worker);
+    // Long-term memory (PostgreSQL in Docker), shared by Ava and the fist.
+    crate::memory::start();
     spawn("snap", snap_worker);
     spawn("hotkey", platform::typing_hotkey);
     crate::overlay::start();
@@ -1909,4 +1925,5 @@ pub fn run() {
     shared().brain.stop();
     laya::stop();
     close_ava();
+    crate::memory::stop();
 }
