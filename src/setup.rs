@@ -102,6 +102,14 @@ pub fn run() -> Result<(), String> {
         &models.join("handpose_estimation_mediapipe_2023feb.onnx"),
     )?;
 
+    download(
+        &format!(
+            "{HF}/opencv/face_detection_yunet/resolve/3cc26e7f1014a5ee5d74a42acee58bafc9d0a310/{}",
+            crate::face::MODEL
+        ),
+        &models.join(crate::face::MODEL),
+    )?;
+
     println!("2/6 ONNX Runtime 1.24.4 + DirectML 1.15.4 (NuGet, 36 MB)");
     if !ort.join("onnxruntime.dll").exists() {
         download(

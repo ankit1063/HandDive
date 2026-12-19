@@ -340,6 +340,8 @@ fn hands_worker() {
     let (mut seq, mut n, mut last_pose) = (0u64, 0u64, None);
     let mut ms = vec![];
     let mut intents = vec![];
+    let mut face_det: Option<crate::face::Detector> = None;
+    let mut face_failed = false;
     loop {
         if !s.cam_run.load(Ordering::Relaxed) {
             engine.step(None, engine.now(), &mut intents);
@@ -379,6 +381,27 @@ fn hands_worker() {
         // While LFM3-Omni holds the GPU, track at half rate.
         if GPU.busy.load(Ordering::Acquire) && n % 2 == 1 {
             continue;
+        }
+        // Ava looks at you: find your face a few times a second while she is shown.
+        if ava_shown() && n % 6 == 0 {
+            if face_det.is_none() && !face_failed {
+                match crate::face::Detector::new() {
+                    Ok(d) => face_det = Some(d),
+                    Err(e) => {
+                        face_failed = true;
+                        log("note", format!("face tracking unavailable: {e}"));
+                    }
+                }
+            }
+            if let Some(d) = face_det.as_mut() {
+                if let Ok(Some(f)) = d.find(&hands::Frame {
+                    rgb: &img.rgb,
+                    w: img.w,
+                    h: img.h,
+                }) {
+                    ava::face(f.x, f.y);
+                }
+            }
         }
         let t0 = Instant::now();
         let hand = match tracker.step(&hands::Frame {
@@ -506,46 +529,61 @@ fn agent_worker() {
 
 /// A turn Ava heard (her mic + VAD): hear it with LFM3-Omni, run it through
 /// the agent, and hand back what to say so she speaks it with lip-sync.
-fn ava_turn(pcm: &[f32]) -> String {
+fn ava_turn(pcm: &[f32], say: &(dyn Fn(String) + Sync)) {
     let s = shared();
     if pcm.len() < 16_000 / 3 {
-        return String::new();
+        return;
     }
+    agent::feel("thinking");
     let text = match s.brain.transcribe(pcm) {
         Ok((t, timing)) if !t.trim().is_empty() => {
             s.metrics.lock().unwrap().ttft = format!("ASR {:.0} ms", timing.total_ms);
             t
         }
-        Ok(_) => return String::new(),
+        Ok(_) => return,
         Err(e) => {
             log("note", format!("Ava speech: {e}"));
-            return "Sorry, I could not hear that.".into();
+            agent::feel("sorry");
+            return say("Sorry, I could not hear that.".into());
         }
     };
     let _one = AGENT.lock().unwrap();
     s.cancel.store(false, Ordering::Relaxed);
     s.busy.store(true, Ordering::Relaxed);
     log("you", format!("(to Ava) {text}"));
-    speech::begin_capture();
-    let r = agent::run(
-        &text,
-        &s.exec,
-        &s.brain,
-        s.laya.load(Ordering::Relaxed),
-        &UiHost,
-    );
-    let mut said = speech::end_capture();
+    // Each line the agent says is spoken by Ava the moment it is said, so
+    // "Opening YouTube." comes before the action and "Done" after the check.
+    let (tx, rx) = crossbeam_channel::unbounded::<String>();
+    speech::begin_capture(tx);
+    let mut spoke = false;
+    let r = std::thread::scope(|sc| {
+        let job = sc.spawn(|| {
+            let r = agent::run(
+                &text,
+                &s.exec,
+                &s.brain,
+                s.laya.load(Ordering::Relaxed),
+                &UiHost,
+            );
+            speech::end_capture();
+            r
+        });
+        for line in rx.iter() {
+            spoke = true;
+            say(line);
+        }
+        job.join().unwrap_or_else(|_| Err("agent crashed".into()))
+    });
     s.busy.store(false, Ordering::Relaxed);
     if let Err(e) = r {
         log("note", e.clone());
-        if said.is_empty() && e != "stopped" {
-            said.push("Sorry, that did not work.".into());
+        if !spoke && e != "stopped" {
+            agent::feel("sorry");
+            say("Sorry, that did not work.".into());
         }
+    } else if !spoke && !ava::aborted() {
+        say("Okay.".into());
     }
-    if said.is_empty() && !ava::aborted() {
-        said.push("Done.".into());
-    }
-    said.join(" ")
 }
 
 /// Height of Ava's panel at the top of the HandDive window (logical px).
@@ -1068,8 +1106,11 @@ fn setup(st: &mut State, waker: Waker) {
     spawn("reaper", || {
         loop {
             std::thread::sleep(Duration::from_secs(30));
-            shared().brain.reap_idle();
-            laya::reap_idle();
+            // While Ava is shown she answers at any moment: keep the models warm.
+            if !ava_shown() {
+                shared().brain.reap_idle();
+                laya::reap_idle();
+            }
             if let Some(w) = shared().waker.get() {
                 w();
             }
@@ -1224,6 +1265,10 @@ fn view(st: &State, _: &mut Cx<State>) -> El {
     .on_press(|st: &mut State| {
         st.camera = !st.camera;
         shared().cam_run.store(st.camera, Ordering::Relaxed);
+        // Start brings Ava in, listening; Stop leaves her as she is.
+        if st.camera && !ava_shown() {
+            open_ava();
+        }
         st.gesture = if st.camera {
             "Looking for a hand".into()
         } else {

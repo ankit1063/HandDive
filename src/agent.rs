@@ -7,7 +7,7 @@
 use crate::brain::{Brain, Timing};
 use crate::input::{self, Action, Executor};
 use crate::observe::{self, Element};
-use crate::{launch, laya, platform, speech};
+use crate::{ava, launch, laya, platform, speech, sysinfo};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -327,16 +327,138 @@ fn finish(host: &dyn Host, kind: &'static str, spoken: &str, log: String) {
     speech::say(spoken);
 }
 
-pub fn run(
+/// Ava's face follows what happens (no-op when she is hidden).
+pub fn feel(kind: &str) {
+    use serde_json::json as j;
+    match kind {
+        "thinking" => ava::cmd(j!({ "emoji": "\u{1f914}" })),
+        "happy" => {
+            ava::cmd(j!({ "mood": "happy" }));
+            ava::cmd(j!({ "emoji": "\u{1f60a}" }));
+        }
+        "done" => {
+            ava::cmd(j!({ "mood": "happy" }));
+            ava::cmd(j!({ "gesture": "thumbup" }));
+        }
+        "wave" => ava::cmd(j!({ "gesture": "handup" })),
+        "sorry" => {
+            // Something went wrong: she looks unhappy and takes off her glasses.
+            ava::cmd(j!({ "mood": "sad" }));
+            ava::cmd(j!({ "emoji": "\u{1f61e}" }));
+            ava::cmd(j!({ "gesture": "shrug" }));
+            ava::cmd(j!({ "glasses": false }));
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_secs(5));
+                ava::cmd(j!({ "glasses": true }));
+                ava::cmd(j!({ "mood": "neutral" }));
+            });
+        }
+        _ => ava::cmd(j!({ "mood": "neutral" })),
+    }
+}
+
+/// What a launch should look like on screen, for the spoken confirmation.
+fn launch_name(a: &Action) -> String {
+    match a {
+        Action::Launch { program, args } => {
+            let last = args
+                .iter()
+                .rev()
+                .find(|a| !a.starts_with("--"))
+                .cloned()
+                .unwrap_or_default();
+            if last.contains("MyComputerFolder") {
+                "This PC".into()
+            } else if last.contains("search_query=")
+                || last.contains("search?q=")
+                || last.contains("/s?k=")
+            {
+                "the search".into()
+            } else if let Some(host) = last
+                .strip_prefix("https://")
+                .map(|r| r.split('/').next().unwrap_or(r))
+            {
+                host.trim_start_matches("www.")
+                    .split('.')
+                    .next()
+                    .unwrap_or(host)
+                    .to_string()
+            } else if let Some(sh) = last.strip_prefix("shell:") {
+                sh.to_string()
+            } else if last.starts_with("ms-settings") {
+                "Settings".into()
+            } else {
+                std::path::Path::new(if last.is_empty() { program } else { &last })
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            }
+        }
+        _ => String::new(),
+    }
+}
+
+/// Did something open? A new or retitled foreground window within 6 s.
+fn verify_opened(before: (isize, String)) -> bool {
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(6) {
+        std::thread::sleep(Duration::from_millis(250));
+        let now = (platform::target(), platform::target_title());
+        if now != before && !now.1.is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Open something and only then say it is done.
+fn open_verified(
+    exec: &Executor,
+    host: &dyn Host,
+    a: &Action,
+    t0: Instant,
+) -> Result<bool, String> {
+    let name = launch_name(a);
+    speech::say(format!("Opening {name}."));
+    let before = (platform::target(), platform::target_title());
+    if !perform(exec, host, a, &[])? {
+        return Ok(false);
+    }
+    if exec.dry_run || verify_opened(before) {
+        feel("done");
+        finish(
+            host,
+            "done",
+            &format!("Done, {name} is open."),
+            format!(
+                "{} \u{b7} verified open, {} ms",
+                describe(a, &[]),
+                t0.elapsed().as_millis()
+            ),
+        );
+        Ok(true)
+    } else {
+        feel("sorry");
+        finish(
+            host,
+            "note",
+            &format!("Sorry, I could not see {name} open."),
+            format!("{} \u{b7} no new window appeared", describe(a, &[])),
+        );
+        Ok(false)
+    }
+}
+
+/// Steps that need no model: keys, PC questions, new folders, opening things.
+/// Returns None when the command is not one of them.
+fn quick(
     goal: &str,
     exec: &Executor,
-    brain: &Brain,
-    use_laya: bool,
     host: &dyn Host,
-) -> Result<(), String> {
-    let t0 = Instant::now();
+    t0: Instant,
+) -> Option<Result<bool, String>> {
     if let Some(a) = instant(goal) {
-        perform(exec, host, &a, &[])?;
+        let r = perform(exec, host, &a, &[]);
         host.event(Event::Log(
             "done",
             format!(
@@ -345,23 +467,133 @@ pub fn run(
                 t0.elapsed().as_millis()
             ),
         ));
-        return Ok(());
+        return Some(r);
     }
-    if let Some(a) = launch::parse(goal) {
-        if perform(exec, host, &a, &[])? {
+    if let Some((answer, open)) = sysinfo::parse(goal) {
+        feel("happy");
+        finish(host, "says", &answer, answer.clone());
+        if let Some(a) = open {
+            let before = (platform::target(), platform::target_title());
+            if let Err(e) = perform(exec, host, &a, &[]) {
+                return Some(Err(e));
+            }
+            if !exec.dry_run && !verify_opened(before) {
+                host.event(Event::Log(
+                    "note",
+                    format!("{} did not appear", launch_name(&a)),
+                ));
+            }
+        }
+        return Some(Ok(true));
+    }
+    if let Some(path) = launch::new_folder(goal) {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let place = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if !exec.dry_run {
+            if let Err(e) = std::fs::create_dir_all(&path) {
+                feel("sorry");
+                finish(
+                    host,
+                    "note",
+                    "Sorry, I could not make that folder.",
+                    format!("new folder: {e}"),
+                );
+                return Some(Ok(false));
+            }
+        }
+        let made = exec.dry_run || path.is_dir();
+        if made {
+            let _ = perform(
+                exec,
+                host,
+                &Action::Launch {
+                    program: "explorer.exe".into(),
+                    args: vec![path.to_string_lossy().into()],
+                },
+                &[],
+            );
+            feel("done");
             finish(
                 host,
                 "done",
-                "On it.",
+                &format!("Done. I made a folder called {name} in {place}, and opened it."),
                 format!(
-                    "{} \u{b7} instant, {} ms",
-                    describe(&a, &[]),
+                    "created {} \u{b7} {} ms",
+                    path.display(),
                     t0.elapsed().as_millis()
                 ),
             );
         }
+        return Some(Ok(made));
+    }
+    if let Some(a) = launch::parse(goal) {
+        return Some(open_verified(exec, host, &a, t0));
+    }
+    None
+}
+
+/// "open my computer and create a new folder": two quick steps, in order.
+fn split_steps(goal: &str) -> Option<Vec<String>> {
+    let g = goal.trim().trim_end_matches(['.', '!', '?']);
+    for sep in [
+        ", and then ",
+        " and then ",
+        ", then ",
+        " then ",
+        ", and ",
+        " and ",
+    ] {
+        if let Some((a, b)) = g.split_once(sep) {
+            let quickish = |s: &str| {
+                instant(s).is_some()
+                    || launch::parse(s).is_some()
+                    || launch::new_folder(s).is_some()
+                    || sysinfo::parse(s).is_some()
+            };
+            if quickish(a) && quickish(b) {
+                return Some(vec![a.trim().to_string(), b.trim().to_string()]);
+            }
+        }
+    }
+    None
+}
+
+pub fn run(
+    goal: &str,
+    exec: &Executor,
+    brain: &Brain,
+    use_laya: bool,
+    host: &dyn Host,
+) -> Result<(), String> {
+    let t0 = Instant::now();
+    let low = goal.trim().to_lowercase();
+    if ["hi", "hello", "hey"].iter().any(|w| {
+        low == *w || low.starts_with(&format!("{w} ")) || low.starts_with(&format!("{w},"))
+    }) {
+        feel("wave");
+    }
+    if let Some(steps) = split_steps(goal) {
+        for st in steps {
+            if let Some(r) = quick(&st, exec, host, t0) {
+                if !r? {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(800));
+            }
+        }
         return Ok(());
     }
+    if let Some(r) = quick(goal, exec, host, t0) {
+        return r.map(|_| ());
+    }
+    feel("thinking");
     let question = is_question(goal);
     let mind = Brain::mind_installed();
     // laya loads in ~10 s; never make a command wait for it. Start it now and
@@ -506,11 +738,13 @@ pub fn run(
                     let s = |k: &str| call.args[k].as_str().unwrap_or_default().to_string();
                     match call.name.as_str() {
                         "answer" => {
+                            feel("happy");
                             let text = two_sentences(&s("text"));
                             finish(host, "says", &text, text.clone());
                             return Ok(());
                         }
                         "done" => {
+                            feel("done");
                             let text = s("summary");
                             let text = if text.is_empty() {
                                 "Done.".into()
@@ -589,6 +823,16 @@ pub fn run(
             ));
             return Ok(());
         }
+        if matches!(a, Action::Launch { .. }) {
+            // Opening something: say it, do it, check it, then say done.
+            let ok = open_verified(exec, host, &a, t0)?;
+            if !ok || question || history.is_empty() && goal.split_whitespace().count() <= 6 {
+                return Ok(());
+            }
+            history.push(what);
+            std::thread::sleep(Duration::from_millis(1200));
+            continue;
+        }
         if !perform(exec, host, &a, &tree.elements)? {
             return Ok(());
         }
@@ -603,16 +847,27 @@ pub fn run(
         our_cursor = exec.cursor().ok();
         // "click the Images link": one grounded click is the whole task.
         if single_click(goal) && matches!(a, Action::ClickElement { .. }) {
-            speech::say("Done.");
+            // Done only if the click visibly did something.
+            std::thread::sleep(Duration::from_millis(700));
+            let changed = observe::capture(1024, 70)
+                .map(|f| {
+                    observe::changed(
+                        prev_fp.as_deref().unwrap_or(&[]),
+                        &observe::fingerprint(&f.full),
+                    ) >= 0.004
+                })
+                .unwrap_or(true);
+            if changed {
+                feel("done");
+                speech::say("Done.");
+            } else {
+                feel("sorry");
+                speech::say("I clicked it, but nothing changed on screen.");
+            }
             return Ok(());
         }
-        let opened = matches!(a, Action::Launch { .. });
         history.push(what);
-        if opened && (question || (history.len() == 1 && goal.split_whitespace().count() <= 6)) {
-            speech::say("On it.");
-            return Ok(()); // "open youtube": nothing left to do
-        }
-        std::thread::sleep(Duration::from_millis(if opened { 1500 } else { 600 }));
+        std::thread::sleep(Duration::from_millis(600));
     }
     Ok(())
 }

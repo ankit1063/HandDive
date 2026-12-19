@@ -49,10 +49,17 @@ async function respond({ id, audio }) {
       body: body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength),
       signal: controller.signal,
     });
-    if (!r.ok) throw new Error(`HandDive: ${r.status} ${await r.text()}`);
-    const reply = await r.json();
-    if (reply.text) post({ kind: "text", id, text: reply.text });
-    if (reply.audio) {
+    if (!r.ok || !r.body) throw new Error(`HandDive: ${r.status} ${await r.text()}`);
+    // One JSON line per spoken line, streamed while HandDive works, so her
+    // speech follows the action: "Opening YouTube." ... "Done, it is open."
+    const reader = r.body.getReader();
+    const dec = new TextDecoder();
+    let pending = "";
+    const speak = (line) => {
+      if (!line.trim()) return;
+      const reply = JSON.parse(line);
+      if (reply.text) post({ kind: "text", id, text: reply.text });
+      if (!reply.audio) return;
       const bytes = Uint8Array.from(atob(reply.audio), (c) => c.charCodeAt(0));
       const all = new Float32Array(bytes.buffer);
       for (let i = 0; i < all.length; i += CHUNK) {
@@ -61,7 +68,18 @@ async function respond({ id, audio }) {
         generated += samples.length;
         post({ kind: "audio", id, samples }, [samples.buffer]);
       }
+    };
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      pending += dec.decode(value, { stream: true });
+      let nl;
+      while ((nl = pending.indexOf("\n")) >= 0) {
+        speak(pending.slice(0, nl));
+        pending = pending.slice(nl + 1);
+      }
     }
+    speak(pending);
   } catch (err) {
     if (err?.name === "AbortError" || controller.signal.aborted) {
       reason = "cancelled";

@@ -9,16 +9,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 static SPEAKING: AtomicBool = AtomicBool::new(false);
 static MUTED: AtomicBool = AtomicBool::new(false);
 /// While Ava handles a turn, replies are collected for her to speak instead.
-static CAPTURE: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
+static CAPTURE: std::sync::Mutex<Option<crossbeam_channel::Sender<String>>> =
+    std::sync::Mutex::new(None);
 
-/// Start collecting what would be said (for Ava's lip-synced voice).
-pub fn begin_capture() {
-    *CAPTURE.lock().unwrap() = Some(vec![]);
+/// Send what would be said to `tx` instead (Ava speaks it, lip-synced).
+pub fn begin_capture(tx: crossbeam_channel::Sender<String>) {
+    *CAPTURE.lock().unwrap() = Some(tx);
 }
 
-/// Stop collecting and return the lines.
-pub fn end_capture() -> Vec<String> {
-    CAPTURE.lock().unwrap().take().unwrap_or_default()
+/// Back to the speakers; closes the channel.
+pub fn end_capture() {
+    CAPTURE.lock().unwrap().take();
 }
 
 /// Windows' voice rendered to mono samples at `rate` Hz (for Ava's lip-sync).
@@ -45,8 +46,8 @@ pub fn say(text: impl Into<String>) {
     if t.trim().is_empty() {
         return;
     }
-    if let Some(c) = CAPTURE.lock().unwrap().as_mut() {
-        c.push(clean(&t));
+    if let Some(c) = CAPTURE.lock().unwrap().as_ref() {
+        let _ = c.send(clean(&t));
         return;
     }
     if MUTED.load(Ordering::Relaxed) {

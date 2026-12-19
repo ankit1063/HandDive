@@ -13,6 +13,7 @@ mod avatar;
 mod bench;
 mod brain;
 mod camera;
+mod face;
 mod gestures;
 mod hands;
 mod input;
@@ -23,6 +24,7 @@ mod platform;
 mod setup;
 mod snap;
 mod speech;
+mod sysinfo;
 mod voice;
 
 use std::sync::atomic::AtomicBool;

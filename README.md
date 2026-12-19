@@ -71,6 +71,29 @@ flowchart LR
 - Press **Start talking** once (browsers need one click before a page may use the mic and play sound).
   Talk over her to interrupt.
 - **Hide Ava** closes her and frees her memory (~250 MB). The small built-in face comes back.
+- **Start** brings her in and she is listening at once: HandDive presses her Start talking for you.
+- **She looks at you.** A 230 KB face detector (YuNet) finds your face in the camera five times a second
+  and her eyes and head turn toward it.
+- **She reacts.** Curious while she thinks, a smile when she answers, a thumbs-up when an action worked,
+  a wave when you say hello. When something fails she looks unhappy, shrugs and takes her glasses off.
+- **She only says "Done" when it is done.** She says "Opening YouTube." first, HandDive does it and checks
+  that the window really appeared, and only then does she say "Done, YouTube is open." Each line is streamed
+  to her as it is said, so her voice stays in step with what happens on screen.
+
+### Things she can do right away (no model, real data)
+
+| Say | What happens |
+|---|---|
+| "How much memory am I using?" | real numbers from Windows, and Task Manager opens |
+| "What is my CPU usage?" / "How much disk space do I have?" / "Battery?" / "What time is it?" | real numbers, spoken |
+| "Create a new folder called Notes on the desktop" (or in Downloads, Documents...) | the folder is made and opened |
+| "Open my computer" / "this PC" / "my laptop" / "file manager" | This PC or Explorer opens, checked |
+| "Open my computer and create a new folder called Ideas" | both steps, in order |
+
+**Speed.** The models stay loaded while Ava is shown, the brain's system prompt and tools are prefilled
+once so each turn only prefills what changed, and llama.cpp reuses its KV cache across turns
+(`--cache-reuse`). vLLM and SGLang have no official Windows builds, and exllamav2 does not support the LFM
+architecture, so llama.cpp on CUDA stays the runtime.
 
 
 

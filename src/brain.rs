@@ -173,6 +173,9 @@ impl Sidecar {
                 "--cache-ram",
                 "0",
             ])
+            // KV cache: reuse the cached prefix even when the middle of the
+            // prompt changed (new screen, same system prompt and tools).
+            .args(["--cache-reuse", "256"])
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         #[cfg(windows)]
@@ -255,6 +258,7 @@ impl Sidecar {
 pub struct Brain {
     ears: Sidecar,
     mind: Sidecar,
+    mind_primed: std::sync::atomic::AtomicBool,
     pub load_ms: Mutex<Option<f64>>,
     agent: ureq::Agent,
 }
@@ -452,6 +456,7 @@ impl Brain {
         Self {
             ears: Sidecar::new("LFM3-Omni", PORT),
             mind: Sidecar::new("LFM3-1.7B", MIND_PORT),
+            mind_primed: std::sync::atomic::AtomicBool::new(false),
             load_ms: Mutex::new(None),
             agent,
         }
@@ -495,10 +500,26 @@ impl Brain {
         if !Self::mind_installed() {
             return Err("LFM3-1.7B is not installed: run `handdive setup`".into());
         }
+        let fresh = !self.mind.running();
         self.mind.ensure(&[
             "-m".into(),
             data_dir().join("models").join(MIND_GGUF).into(),
-        ])
+        ])?;
+        if fresh {
+            self.mind_primed.store(false, Ordering::Relaxed);
+        }
+        // Prefill the system prompt and tool list once, so every real turn
+        // only prefills what changed (the screen and what you said).
+        if !self.mind_primed.swap(true, Ordering::Relaxed) {
+            let _ = self.chat(
+                &self.mind,
+                json!({
+                    "messages": [ { "role": "system", "content": MIND }, { "role": "user", "content": "hi" } ],
+                    "tools": mind_tools(), "temperature": 0, "max_tokens": 1
+                }),
+            );
+        }
+        Ok(())
     }
 
     /// RAM held by the sidecars right now.
