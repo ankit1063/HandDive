@@ -30,16 +30,20 @@ The window stays on top (and can be see-through), so you can watch it work on th
 ![Cloud](https://img.shields.io/badge/cloud%20calls-0-3ee58f)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
-<a href="docs/demo-ava.mp4"><img src="docs/demo-ava.jpg" width="800" alt="HandDive with Ava: a 3D avatar inside the window answers questions and opens YouTube, a search, the weather and This PC by voice"></a>
+<a href="docs/demo-ava.mp4"><img src="docs/demo-ava.gif" width="800" alt="HandDive with Ava: a 3D avatar inside the window answers questions and opens YouTube, a search, the weather and This PC by voice"></a>
 
-<sub>▶ <a href="docs/demo-ava.mp4">demo-ava.mp4</a> (64 s, 1 MB, with sound). A real run on an RTX 4070 laptop: Ava hears six spoken
+<sub>▶ Click for <a href="docs/demo-ava.mp4">demo-ava.mp4</a> with sound (64 s, 1 MB). A real run on an RTX 4070 laptop: Ava hears six spoken
 requests (a recorded voice fed to her mic), HandDive answers and acts with its local models, and she replies with lip-sync.
 Questions, YouTube, a YouTube search, a Google search, "what am I looking at?" and This PC.</sub>
+
+<details><summary>Earlier demo: gestures on Calculator (18 s)</summary>
 
 <img src="docs/demo.gif" width="800" alt="HandDive demo: a hand pinches 7 + 8 = on Calculator, then the spoken command Open the Rust playground opens it">
 
 <sub>▶ <a href="docs/demo.mp4">demo.mp4</a> (18 s, 300 KB). Real cursor, real clicks, real models on an RTX 4070 laptop.
 The hand is scripted (<code>handdive --demo</code>): a recorder can't raise one, so a synthetic hand feeds the same gesture engine the webcam does.</sub>
+
+</details>
 
 </div>
 
