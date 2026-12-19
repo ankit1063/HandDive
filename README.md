@@ -245,6 +245,24 @@ HandDive reticle set:
 
 `handdive overlay-test` shows each reticle for a few seconds.
 
+## One Ava, one voice, one memory
+
+- **One voice.** While Ava is shown, every reply comes out of her mouth with lip-sync, also for commands
+  given with the fist or typed. Her own mic ignores you while you hold a fist, so nothing is answered twice.
+- **One memory, in PostgreSQL.** HandDive runs its own container, `handdive-postgres`
+  (postgres:16-alpine, `127.0.0.1:5434`, data in the `handdive-pgdata` volume), with Docker. It starts the
+  container (and Docker Desktop, if needed) when the app opens, and stops it when the app closes. Three tables:
+  - `messages`: what you said and what was answered, from Ava, the fist or the text box.
+  - `actions`: every step tried and whether it worked.
+  - `lessons`: what went wrong on a task, given to the brain the next time a similar task comes up.
+
+  The last exchanges and matching lessons go into every planning step, so Ava remembers you across restarts.
+  `handdive memory` shows what is stored. Without Docker, HandDive keeps working with this session's
+  context only.
+- **She looks at you** when the camera is on (YuNet face detector on a letterboxed 640×640 copy of the
+  frame, five times a second).
+- **Mic permission** for her page is set in her private browser profile, so she starts listening straight away.
+
 ## Thinking, context and barge-in
 
 - **Think first.** For a request with several actions ("search for X, and then open the first result"),

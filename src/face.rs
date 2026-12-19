@@ -1,5 +1,5 @@
 //! Where your face is in the camera, so Ava can look at you. YuNet
-//! (opencv_zoo, 230 KB ONNX) on a 160x128 copy of the frame, a few times a
+//! (opencv_zoo, 230 KB ONNX) on a letterboxed copy of the frame, a few times a
 //! second, only while Ava is shown and the camera is on.
 
 use crate::hands::{self, Frame};
@@ -7,8 +7,9 @@ use ort::session::Session;
 use ort::value::Tensor;
 
 pub const MODEL: &str = "face_detection_yunet_2023mar.onnx";
-const W: usize = 160;
-const H: usize = 128;
+/// The model's input is fixed at 640x640; the frame is letterboxed into it.
+const W: usize = 640;
+const H: usize = 640;
 
 pub struct Face {
     /// Centre of the face, 0..1 of the mirrored (selfie) frame.
@@ -40,12 +41,18 @@ impl Detector {
     }
 
     pub fn find(&mut self, f: &Frame) -> Result<Option<Face>, String> {
-        // NCHW, BGR, 0..255, nearest-neighbour downscale.
-        for y in 0..H {
-            let sy = y * f.h / H;
-            for x in 0..W {
-                let sx = x * f.w / W;
-                let p = (sy * f.w + sx) * 3;
+        // NCHW, BGR, 0..255: the frame scaled to fit, top-left, black padding.
+        let scale = W as f32 / f.w.max(f.h) as f32;
+        let (sw, sh) = (
+            ((f.w as f32 * scale) as usize).min(W),
+            ((f.h as f32 * scale) as usize).min(H),
+        );
+        self.buf.fill(0.0);
+        for y in 0..sh {
+            let sy = (y as f32 / scale) as usize;
+            for x in 0..sw {
+                let sx = (x as f32 / scale) as usize;
+                let p = (sy.min(f.h - 1) * f.w + sx.min(f.w - 1)) * 3;
                 let o = y * W + x;
                 self.buf[o] = f.rgb[p + 2] as f32;
                 self.buf[W * H + o] = f.rgb[p + 1] as f32;
@@ -74,8 +81,8 @@ impl Detector {
                     continue;
                 }
                 let (r, c) = ((i / cols) as f32, (i % cols) as f32);
-                let cx = (c + bbox[i * 4]) * stride as f32 / W as f32;
-                let cy = (r + bbox[i * 4 + 1]) * stride as f32 / H as f32;
+                let cx = (c + bbox[i * 4]) * stride as f32 / sw as f32;
+                let cy = (r + bbox[i * 4 + 1]) * stride as f32 / sh as f32;
                 best = Some(Face {
                     x: 1.0 - cx, // mirror: you see yourself as in a mirror
                     y: cy,

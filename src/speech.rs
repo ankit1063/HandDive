@@ -12,6 +12,14 @@ static MUTED: AtomicBool = AtomicBool::new(false);
 static CAPTURE: std::sync::Mutex<Option<crossbeam_channel::Sender<String>>> =
     std::sync::Mutex::new(None);
 
+/// When set, every spoken line goes here instead of the speakers (Ava says
+/// it, lip-synced), so there is only ever one voice.
+static ROUTE: std::sync::Mutex<Option<fn(String)>> = std::sync::Mutex::new(None);
+
+pub fn set_route(r: Option<fn(String)>) {
+    *ROUTE.lock().unwrap() = r;
+}
+
 /// Send what would be said to `tx` instead (Ava speaks it, lip-synced).
 pub fn begin_capture(tx: crossbeam_channel::Sender<String>) {
     *CAPTURE.lock().unwrap() = Some(tx);
@@ -48,6 +56,13 @@ pub fn say(text: impl Into<String>) {
     }
     if let Some(c) = CAPTURE.lock().unwrap().as_ref() {
         let _ = c.send(clean(&t));
+        return;
+    }
+    let route = *ROUTE.lock().unwrap();
+    if let Some(r) = route {
+        if !MUTED.load(Ordering::Relaxed) {
+            r(clean(&t));
+        }
         return;
     }
     if MUTED.load(Ordering::Relaxed) {

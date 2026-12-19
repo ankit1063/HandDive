@@ -7,7 +7,7 @@
 use crate::brain::{Brain, Timing};
 use crate::input::{self, Action, Executor};
 use crate::observe::{self, Element};
-use crate::{assist, ava, launch, laya, overlay, platform, speech, sysinfo};
+use crate::{assist, ava, launch, laya, memory, overlay, platform, speech, sysinfo};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -479,6 +479,7 @@ fn preview(a: &Action, els: &[Element], how: &str) -> bool {
 
 fn finish(host: &dyn Host, kind: &'static str, spoken: &str, log: String) {
     remember(format!("HandDive: {spoken}"));
+    memory::message("handdive", "assistant", spoken);
     host.event(Event::Log(kind, log));
     speech::say(spoken);
 }
@@ -497,6 +498,12 @@ pub fn remember(line: String) {
 }
 
 fn recent() -> String {
+    // The shared long-term memory first (PostgreSQL), then this session's.
+    if let Some(lines) = memory::recent(10) {
+        if !lines.is_empty() {
+            return lines.join("\n");
+        }
+    }
     let r = RECENT.lock().unwrap();
     if r.is_empty() {
         "(none)".into()
@@ -569,22 +576,20 @@ fn quick_prefix(goal: &str) -> Option<(String, String)> {
 
 /// Ava's face follows what happens (no-op when she is hidden).
 pub fn feel(kind: &str) {
+    // Moods and gestures only: TalkingHead's emoji expressions include winks
+    // and squints that read as her closing one eye mid-sentence.
     use serde_json::json as j;
     match kind {
-        "thinking" => ava::cmd(j!({ "emoji": "\u{1f914}" })),
-        "happy" => {
-            ava::cmd(j!({ "mood": "happy" }));
-            ava::cmd(j!({ "emoji": "\u{1f60a}" }));
-        }
+        "thinking" => ava::cmd(j!({ "mood": "neutral" })),
+        "happy" => ava::cmd(j!({ "mood": "happy" })),
         "done" => {
             ava::cmd(j!({ "mood": "happy" }));
             ava::cmd(j!({ "gesture": "thumbup" }));
         }
         "wave" => ava::cmd(j!({ "gesture": "handup" })),
         "sorry" => {
-            // Something went wrong: she looks unhappy and takes off her glasses.
+            // Something went wrong: she looks unhappy, shrugs and takes off her glasses.
             ava::cmd(j!({ "mood": "sad" }));
-            ava::cmd(j!({ "emoji": "\u{1f61e}" }));
             ava::cmd(j!({ "gesture": "shrug" }));
             ava::cmd(j!({ "glasses": false }));
             std::thread::spawn(|| {
@@ -679,6 +684,19 @@ fn open_verified(
         Ok(true)
     } else {
         feel("sorry");
+        memory::lesson(
+            &describe(a, &[]),
+            &format!(
+                "{} did not open a window this way; try opening it from the Start menu or by its site.",
+                name
+            ),
+        );
+        memory::action(
+            &describe(a, &[]),
+            &describe(a, &[]),
+            false,
+            "no window appeared",
+        );
         finish(
             host,
             "note",
@@ -815,6 +833,7 @@ pub fn run(
 ) -> Result<(), String> {
     let t0 = Instant::now();
     remember(format!("User: {goal}"));
+    memory::message("handdive", "user", goal);
     let low = goal.trim().to_lowercase();
     if ["hi", "hello", "hey"].iter().any(|w| {
         low == *w || low.starts_with(&format!("{w} ")) || low.starts_with(&format!("{w},"))
@@ -1036,9 +1055,15 @@ pub fn run(
         let list = element_list(&tree.elements, frame.width, frame.height);
         // LFM3-1.7B, the brain: answer, open something, or act on the element list.
         if action.is_none() && mind && look.is_none() {
+            let lessons = memory::lessons_for(goal);
             let context = format!(
-                "{hint}\nPlan: {}\nRecent conversation:\n{}",
+                "{hint}\nPlan: {}\nLessons from past mistakes on similar tasks: {}\nRecent conversation:\n{}",
                 if plan.is_empty() { "(none)" } else { &plan },
+                if lessons.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    lessons.join("; ")
+                },
                 recent()
             );
             match brain.think(goal, &title, &list, &context, &history, question) {
@@ -1126,6 +1151,12 @@ pub fn run(
             continue;
         }
         if history.last().is_some_and(|h| h.starts_with(what.as_str())) {
+            memory::lesson(
+                goal,
+                &format!(
+                    "Repeating \u{201c}{what}\u{201d} did not finish this task; try a different element, a keyboard shortcut, or open the page directly."
+                ),
+            );
             host.event(Event::Log(
                 "note",
                 format!("Stopped: the model repeated \u{201c}{what}\u{201d}."),
@@ -1181,9 +1212,16 @@ pub fn run(
             } else {
                 feel("sorry");
                 speech::say("I clicked it, but nothing changed on screen.");
+                memory::lesson(
+                    goal,
+                    &format!(
+                        "Clicking \u{201c}{what}\u{201d} changed nothing on screen; that element is probably not the right target."
+                    ),
+                );
             }
             return Ok(());
         }
+        memory::action(goal, &what, true, &how);
         history.push(what);
         std::thread::sleep(Duration::from_millis(600));
     }

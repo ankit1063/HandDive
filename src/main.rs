@@ -20,6 +20,7 @@ mod hands;
 mod input;
 mod launch;
 mod laya;
+mod memory;
 mod observe;
 mod overlay;
 mod platform;
@@ -55,6 +56,7 @@ COMMANDS:
                  --show-me to only point at each step, --fast to snap instead of glide)
     say <text>   Speak a line with the voice-reply engine
     laya-setup   Install laya-browser + laya-cua (the app also does this by itself)
+    memory       Show what Ava and HandDive remember (PostgreSQL in Docker)
     doctor       Print what HandDive can see (JSON)
     help         Show this text
 
@@ -145,6 +147,44 @@ fn main() {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
         }
+        "face-test" => {
+            // Run the face detector on a photo: prints where the face is.
+            let img = image::open(flag(&args, "--image").expect("--image <file>"))
+                .expect("read image")
+                .to_rgb8();
+            let f = hands::Frame {
+                rgb: img.as_raw(),
+                w: img.width() as usize,
+                h: img.height() as usize,
+            };
+            match face::Detector::new().and_then(|mut d| d.find(&f)) {
+                Ok(Some(face)) => println!(
+                    "face at {:.2}, {:.2} (score {:.2})",
+                    face.x, face.y, face.score
+                ),
+                Ok(None) => println!("no face"),
+                Err(e) => println!("error: {e}"),
+            }
+        }
+        "memory" => {
+            // What Ava and HandDive remember (PostgreSQL in Docker).
+            memory::start();
+            for _ in 0..300 {
+                if memory::ready() || memory::failed() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            match memory::counts() {
+                Some((m, l)) => {
+                    println!("{m} messages, {l} lessons");
+                    for line in memory::recent(10).unwrap_or_default() {
+                        println!("  {line}");
+                    }
+                }
+                None => println!("memory is not available (is Docker running?)"),
+            }
+        }
         "elements" => {
             // What the agent reads from the window in front (for debugging plans).
             platform::start_watchers();
@@ -233,6 +273,13 @@ fn ask(args: &[String]) {
     let text = text.join(" ");
     platform::start_watchers();
     overlay::start();
+    memory::start();
+    for _ in 0..150 {
+        if memory::ready() || memory::failed() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
     if args.iter().any(|a| a == "--show-me") {
         assist::set_mode(assist::Mode::ShowMe);
     }
@@ -259,6 +306,7 @@ fn ask(args: &[String]) {
     }
     brain.stop();
     laya::stop();
+    memory::stop();
 }
 
 /// Run the hand tracker on an image file: draws landmarks into `<out>-cpu.png`

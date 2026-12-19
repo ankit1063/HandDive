@@ -76,6 +76,14 @@ pub fn cmd(v: serde_json::Value) {
     }
 }
 
+/// Ava says `text` out loud (outside a turn she heard herself), lip-synced.
+pub fn speak(text: String) {
+    if let Some(pcm) = crate::speech::synthesize(&text, 24_000) {
+        let bytes: Vec<u8> = pcm.iter().flat_map(|v| v.to_le_bytes()).collect();
+        cmd(json!({ "say": b64(&bytes), "text": format!("{text} ") }));
+    }
+}
+
 /// Your face, for Ava's eyes.
 pub fn face(x: f32, y: f32) {
     *FACE.lock().unwrap() = Some((x, y, std::time::Instant::now()));
@@ -347,6 +355,27 @@ fn browser() -> Option<PathBuf> {
     })
 }
 
+/// Let Ava's page (and only it) use the microphone without asking: the
+/// permission bubble would be hidden inside the HandDive window and she would
+/// stay on "Connecting" forever. Written into her private profile before start.
+fn grant_mic(profile: &std::path::Path) {
+    let dir = profile.join("Default");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("Preferences");
+    let mut prefs: serde_json::Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_else(|| json!({}));
+    let origin = format!("http://127.0.0.1:{PORT},*");
+    let allow = json!({ "setting": 1, "last_modified": "13400000000000000" });
+    for kind in ["media_stream_mic", "sound", "autoplay"] {
+        prefs["profile"]["content_settings"]["exceptions"][kind][&origin] = allow.clone();
+    }
+    if let Ok(t) = serde_json::to_string(&prefs) {
+        let _ = std::fs::write(&path, t);
+    }
+}
+
 /// Show Ava in her own small window (an app window of Chrome or Edge with a
 /// private profile in HandDive's folder).
 pub fn open() -> Result<(), String> {
@@ -357,6 +386,7 @@ pub fn open() -> Result<(), String> {
     }
     let exe = browser().ok_or("Chrome or Edge is needed to show Ava")?;
     let profile = data_dir().join("ava-browser");
+    grant_mic(&profile);
     let mut cmd = std::process::Command::new(exe);
     // Testing and demos: feed Ava a recorded clip instead of the microphone.
     if let Ok(wav) = std::env::var("HANDDIVE_AVA_TEST_MIC") {

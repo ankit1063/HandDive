@@ -19,6 +19,20 @@ function apply(cmd) {
     if (cmd.gesture) head.playGesture(cmd.gesture, cmd.seconds ?? 2.5);
     if (cmd.emoji) head.speakEmoji(cmd.emoji);
     if (typeof cmd.glasses === "boolean") s.setGlasses(cmd.glasses);
+    if (cmd.say) {
+      // A reply to a command HandDive heard itself (the fist): she says it.
+      const voice = /** @type {any} */ (window).getVoice?.();
+      const bytes = Uint8Array.from(atob(cmd.say), (c) => c.charCodeAt(0));
+      const pcm = new Float32Array(bytes.buffer);
+      if (voice?.pushAudio) {
+        // Her playback worklet buffers a lead-in and only plays the tail on a
+        // flush: open a turn, push the whole line, then end the turn.
+        voice.beginTurn?.();
+        if (cmd.text) voice.pushText?.(cmd.text);
+        for (let i = 0; i < pcm.length; i += 4800) voice.pushAudio(pcm.slice(i, i + 4800));
+        voice.endTurn?.();
+      }
+    }
   } catch (e) {
     console.warn("HandDive control:", e);
   }
