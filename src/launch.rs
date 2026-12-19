@@ -128,8 +128,10 @@ fn app(name: &str) -> Option<Action> {
             browse("", &["--incognito"])
         }
         "edge" | "microsoft edge" => exe(&edge()?.to_string_lossy()),
-        "my computer" | "this pc" | "computer" | "my pc" => shell("shell:MyComputerFolder"),
-        "file explorer" | "explorer" | "files" | "my files" => exe("explorer.exe"),
+        "my computer" | "this pc" | "computer" | "my pc" | "this computer" | "the computer"
+        | "my laptop" | "this laptop" | "drives" | "my drives" => shell("shell:MyComputerFolder"),
+        "file explorer" | "explorer" | "files" | "my files" | "file manager"
+        | "windows explorer" => exe("explorer.exe"),
         "downloads" | "my downloads" | "downloads folder" => shell("shell:Downloads"),
         "documents" | "my documents" | "documents folder" => shell("shell:Personal"),
         "desktop folder" => shell("shell:Desktop"),
@@ -269,6 +271,78 @@ pub fn parse(text: &str) -> Option<Action> {
     None
 }
 
+fn known_folder(where_: &str) -> Option<PathBuf> {
+    let home = PathBuf::from(env("USERPROFILE"));
+    let pick = |names: &[&str]| -> Option<PathBuf> {
+        // OneDrive moves Desktop/Documents; prefer the folder that exists.
+        names
+            .iter()
+            .flat_map(|n| [home.join("OneDrive").join(n), home.join(n)])
+            .find(|p| p.is_dir())
+    };
+    Some(match where_ {
+        w if w.contains("download") => pick(&["Downloads"])?,
+        w if w.contains("document") => pick(&["Documents"])?,
+        w if w.contains("picture") || w.contains("photo") => pick(&["Pictures"])?,
+        w if w.contains("music") => pick(&["Music"])?,
+        w if w.contains("video") => pick(&["Videos"])?,
+        _ => pick(&["Desktop"])?,
+    })
+}
+
+/// "create a new folder called Projects on the desktop": the folder to make.
+pub fn new_folder(text: &str) -> Option<PathBuf> {
+    let t = text.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
+    let t = t.strip_prefix("please ").unwrap_or(&t);
+    let rest = [
+        "create a new folder",
+        "make a new folder",
+        "create new folder",
+        "new folder",
+        "create a folder",
+        "make a folder",
+    ]
+    .iter()
+    .find_map(|p| t.strip_prefix(p))?;
+    let (name_part, where_) = match rest.find(" on ").or_else(|| rest.find(" in ")) {
+        Some(i) => (&rest[..i], &rest[i + 4..]),
+        None => (rest, ""),
+    };
+    let name = name_part
+        .trim()
+        .trim_start_matches("called ")
+        .trim_start_matches("named ")
+        .trim();
+    let clean: String = name
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+        .collect();
+    let base = known_folder(where_)?;
+    let title = |s: &str| {
+        s.split_whitespace()
+            .map(|w| {
+                let mut c = w.chars();
+                c.next()
+                    .map(|f| f.to_uppercase().chain(c).collect::<String>())
+                    .unwrap_or_default()
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let wanted = if clean.trim().is_empty() {
+        "New folder".to_string()
+    } else {
+        title(clean.trim())
+    };
+    let mut p = base.join(&wanted);
+    let mut n = 2;
+    while p.exists() {
+        p = base.join(format!("{wanted} ({n})"));
+        n += 1;
+    }
+    Some(p)
+}
+
 /// For the LFM tools `open_app` / `open_url` / `web_search`.
 pub fn tool(name: &str, a: &serde_json::Value) -> Option<Action> {
     let s = |k: &str| a[k].as_str().unwrap_or_default().trim().to_string();
@@ -319,6 +393,19 @@ mod tests {
         assert!(target(parse("open youtube")).contains("youtube.com"));
         assert!(parse("open the rust playground link on screen").is_none());
         assert!(parse("what time is it").is_none());
+    }
+
+    #[test]
+    fn folders() {
+        let p = new_folder("Create a new folder called demo stuff on the desktop.").unwrap();
+        assert!(p.to_string_lossy().contains("Desktop") && p.ends_with("Demo Stuff"));
+        assert!(
+            new_folder("make a new folder in downloads")
+                .unwrap()
+                .to_string_lossy()
+                .contains("Downloads")
+        );
+        assert!(new_folder("open the folder").is_none());
     }
 
     #[test]

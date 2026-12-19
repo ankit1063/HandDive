@@ -8,21 +8,25 @@
 
 mod agent;
 mod app;
+mod assist;
 mod ava;
 mod avatar;
 mod bench;
 mod brain;
 mod camera;
+mod face;
 mod gestures;
 mod hands;
 mod input;
 mod launch;
 mod laya;
 mod observe;
+mod overlay;
 mod platform;
 mod setup;
 mod snap;
 mod speech;
+mod sysinfo;
 mod voice;
 
 use std::sync::atomic::AtomicBool;
@@ -47,7 +51,8 @@ COMMANDS:
     setup        Download the runtimes and models (~2.4 GB with CUDA, once)
     bench        Measure this machine (capture, OCR, hands, LFM3-Omni)
     hands-test   Run hand tracking on an image: --image <file> [--out <prefix>]
-    ask <text>   Run one command or question through the agent (add --dry-run to only log)
+    ask <text>   Run one command or question through the agent (add --dry-run to only log,
+                 --show-me to only point at each step, --fast to snap instead of glide)
     say <text>   Speak a line with the voice-reply engine
     laya-setup   Install laya-browser + laya-cua (the app also does this by itself)
     doctor       Print what HandDive can see (JSON)
@@ -140,6 +145,44 @@ fn main() {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
         }
+        "elements" => {
+            // What the agent reads from the window in front (for debugging plans).
+            platform::start_watchers();
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let t = observe::elements(platform::target(), 600, 250);
+            println!(
+                "{} ({} elements)",
+                platform::target_title(),
+                t.elements.len()
+            );
+            for e in &t.elements {
+                println!(
+                    "#{} {} {} @{},{} {}x{} {:?}",
+                    e.id, e.role, e.kind, e.x, e.y, e.w, e.h, e.label
+                );
+            }
+        }
+        "overlay-test" => {
+            // Each reticle state for 3 s, with a ring and a caption (for checking the overlay).
+            overlay::start();
+            let sleep = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+            for (k, label) in [
+                (overlay::Reticle::Glide, ""),
+                (overlay::Reticle::Pinch, "SNAP: Images"),
+                (overlay::Reticle::Agent, "CLICK \u{b7} laya 82%"),
+                (overlay::Reticle::Gate, "HOLD FOR \u{1f44d}"),
+            ] {
+                overlay::annotate(
+                    vec![(1640, 150, 90, 40, "CLICK \u{b7} laya".into())],
+                    "Clicking \u{201c}Images\u{201d}",
+                    3.0,
+                );
+                overlay::reticle(1685, 170, k, label);
+                sleep(3000);
+            }
+            overlay::amber(true);
+            sleep(2000);
+        }
         "laya-setup" => {
             if let Err(e) = laya::install(&|l| println!("{l}")) {
                 eprintln!("laya setup: {e}");
@@ -189,6 +232,13 @@ fn ask(args: &[String]) {
         .collect();
     let text = text.join(" ");
     platform::start_watchers();
+    overlay::start();
+    if args.iter().any(|a| a == "--show-me") {
+        assist::set_mode(assist::Mode::ShowMe);
+    }
+    if args.iter().any(|a| a == "--fast") {
+        assist::set_fast(true);
+    }
     std::thread::sleep(std::time::Duration::from_millis(300));
     let exec = input::Executor::new(DRY_RUN.load(std::sync::atomic::Ordering::Relaxed));
     let brain = brain::Brain::new();

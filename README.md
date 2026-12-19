@@ -71,6 +71,29 @@ flowchart LR
 - Press **Start talking** once (browsers need one click before a page may use the mic and play sound).
   Talk over her to interrupt.
 - **Hide Ava** closes her and frees her memory (~250 MB). The small built-in face comes back.
+- **Start** brings her in and she is listening at once: HandDive presses her Start talking for you.
+- **She looks at you.** A 230 KB face detector (YuNet) finds your face in the camera five times a second
+  and her eyes and head turn toward it.
+- **She reacts.** Curious while she thinks, a smile when she answers, a thumbs-up when an action worked,
+  a wave when you say hello. When something fails she looks unhappy, shrugs and takes her glasses off.
+- **She only says "Done" when it is done.** She says "Opening YouTube." first, HandDive does it and checks
+  that the window really appeared, and only then does she say "Done, YouTube is open." Each line is streamed
+  to her as it is said, so her voice stays in step with what happens on screen.
+
+### Things she can do right away (no model, real data)
+
+| Say | What happens |
+|---|---|
+| "How much memory am I using?" | real numbers from Windows, and Task Manager opens |
+| "What is my CPU usage?" / "How much disk space do I have?" / "Battery?" / "What time is it?" | real numbers, spoken |
+| "Create a new folder called Notes on the desktop" (or in Downloads, Documents...) | the folder is made and opened |
+| "Open my computer" / "this PC" / "my laptop" / "file manager" | This PC or Explorer opens, checked |
+| "Open my computer and create a new folder called Ideas" | both steps, in order |
+
+**Speed.** The models stay loaded while Ava is shown, the brain's system prompt and tools are prefilled
+once so each turn only prefills what changed, and llama.cpp reuses its KV cache across turns
+(`--cache-reuse`). vLLM and SGLang have no official Windows builds, and exllamav2 does not support the LFM
+architecture, so llama.cpp on CUDA stays the runtime.
 
 
 
@@ -191,6 +214,53 @@ Short spoken commands never touch a model ("scroll down", "new tab", "go back", 
 
 Questions ("what is on my screen?", "what's the capital of France?") are answered out loud by LFM3-1.7B.
 Risky steps (closing windows, deleting, paying, sending, `win+…` chords) wait for a 👍.
+
+## Sharing the screen with the agent
+
+HandDive draws on top of your screen with two click-through windows that never take focus, using the
+HandDive reticle set:
+
+| Reticle | When |
+|---|---|
+| **Gesture glide** (teal crosshair) | your open hand moves the cursor |
+| **Pinch target** (locked ring + `SNAP: Images`) | thumb and index close in on an element |
+| **Agent drive** (blue ring + `CLICK · laya`) | the agent is about to act, and why it chose that element |
+| **Safety gate** (amber ring + `HOLD FOR 👍`) | a risky step waits for your thumbs-up |
+
+- **Do it / Show me.** In *Show me* the agent circles each step, captions it and says it, and you click
+  it yourself: a way to learn a workflow instead of watching it happen.
+- **Speed profiles.** *Safe glide* moves the cursor visibly to its target (`cursor_glide_ms` = 420),
+  *Fast* snaps straight to the UI Automation centre.
+- **Human always wins.** Move the mouse while the agent is gliding and it stops at once, yields to you
+  for 1.5 s and its reticle turns amber. Esc Esc still stops everything.
+- **Magnetic snap.** While your hand steers, the cursor is pulled gently toward the centre of the button
+  under it (from the window's accessibility tree, refreshed about once a second only while a hand is
+  in view). As thumb and index close in, the reticle locks onto that button, so the pinch lands on its
+  centre instead of on hand tremor. The click fires on a clean pinch.
+- **Reach.** *Max* is now the default, and *Ultra* moves the cursor across the whole screen with about a
+  finger's worth of hand movement.
+- **Action log** (off by default, metadata only): held, cancelled, failed and taken-over actions go to
+  `%LOCALAPPDATA%\HandDive\audit.log`, to debug bad plans.
+- The footer shows live **CPU, app RAM, GPU load and VRAM**.
+
+`handdive overlay-test` shows each reticle for a few seconds.
+
+## Thinking, context and barge-in
+
+- **Think first.** For a request with several actions ("search for X, and then open the first result"),
+  LFM3-1.7B first writes a short numbered plan (shown in the log as `plan`), and every step after that
+  plans against it. Single actions skip this, so they stay fast.
+- **One conversation.** The last few exchanges, spoken to Ava, said with the fist or typed, go to the
+  brain with every step, so follow-ups keep their context. **Ctrl+Shift+Space** from any app brings
+  HandDive forward to type a command or a correction.
+- **Barge-in.** Start talking again (fist, or talk over Ava) and the running task stops and is re-planned
+  from what you say now. An instant first part ("open YouTube and ...") runs at once while the rest is
+  planned, and a search after it stays on that site.
+- **Results.** "Open the first / second result" picks the real result links (organic results first, not
+  filters or menus), after waiting for the page to load.
+- **Delta watching.** When neither the window nor the pixels changed since the last look, the UI tree
+  walk and OCR are skipped and the last reading is reused.
+- `handdive elements` prints what the agent reads from the window in front, for debugging plans.
 
 ## Quick start (Windows 10/11)
 

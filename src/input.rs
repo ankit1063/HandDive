@@ -243,6 +243,55 @@ impl Executor {
         ))
     }
 
+    /// Move the cursor to (px, py) the way the speed profile says: a visible
+    /// glide (SAFE) or a snap (FAST). If you move the mouse during the glide,
+    /// the agent stops and yields to you.
+    fn glide_to(&self, px: i32, py: i32) -> Result<(), String> {
+        let ms = crate::assist::cursor_glide_ms();
+        let label = crate::assist::intent();
+        let reticle = |x: i32, y: i32| {
+            crate::overlay::reticle(x, y, crate::overlay::Reticle::Agent, label.clone())
+        };
+        if ms == 0 {
+            reticle(px, py);
+            return self.with(|e| {
+                e.move_mouse(px, py, Coordinate::Abs)
+                    .map_err(|e| e.to_string())
+            });
+        }
+        let (x0, y0) = self.cursor().unwrap_or((px, py));
+        let steps = (ms / 12).max(2) as i32;
+        let mut last = (x0, y0);
+        for k in 1..=steps {
+            if let Ok((cx, cy)) = self.cursor() {
+                if (cx - last.0).abs() + (cy - last.1).abs() > 24
+                    && !platform::hand_moved_within(300)
+                {
+                    crate::assist::human_took_over();
+                    return Err("you took over the mouse, so I stopped".into());
+                }
+            }
+            let t = k as f64 / steps as f64;
+            let e = if t < 0.5 {
+                2.0 * t * t
+            } else {
+                1.0 - (-2.0 * t + 2.0).powi(2) / 2.0
+            };
+            let (x, y) = (
+                x0 + ((px - x0) as f64 * e).round() as i32,
+                y0 + ((py - y0) as f64 * e).round() as i32,
+            );
+            self.with(|en| {
+                en.move_mouse(x, y, Coordinate::Abs)
+                    .map_err(|e| e.to_string())
+            })?;
+            reticle(x, y);
+            last = (x, y);
+            std::thread::sleep(std::time::Duration::from_millis(12));
+        }
+        Ok(())
+    }
+
     /// Run one action. `elements` is the last observation (for *_element ops).
     pub fn run(&self, action: &Action, elements: &[Element]) -> Result<Value, String> {
         if platform::is_stopped() {
@@ -277,10 +326,7 @@ impl Executor {
             } => {
                 if let (Some(x), Some(y)) = (x, y) {
                     let (px, py) = self.to_px(*x, *y)?;
-                    self.with(|e| {
-                        e.move_mouse(px, py, Coordinate::Abs)
-                            .map_err(|e| e.to_string())
-                    })?;
+                    self.glide_to(px, py)?;
                 }
                 for _ in 0..(*count).clamp(1, 3) {
                     self.with(|e| {
@@ -316,18 +362,16 @@ impl Executor {
             }
             Action::ClickElement { id } => {
                 let (px, py) = center(*id)?;
+                self.glide_to(px, py)?;
                 self.with(|e| {
-                    e.move_mouse(px, py, Coordinate::Abs)
-                        .map_err(|e| e.to_string())?;
                     e.button(Button::Left, Direction::Click)
                         .map_err(|e| e.to_string())
                 })?;
             }
             Action::FillElement { id, text } => {
                 let (px, py) = center(*id)?;
+                self.glide_to(px, py)?;
                 self.with(|e| {
-                    e.move_mouse(px, py, Coordinate::Abs)
-                        .map_err(|e| e.to_string())?;
                     e.button(Button::Left, Direction::Click)
                         .map_err(|e| e.to_string())
                 })?;

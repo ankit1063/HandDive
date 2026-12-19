@@ -113,7 +113,7 @@ fn env() -> Result<&'static ort::environment::Environment, String> {
     .map_err(|e| e.clone())
 }
 
-fn session(path: &Path, gpu: bool) -> Result<Session, String> {
+pub fn session(path: &Path, gpu: bool) -> Result<Session, String> {
     let mut b = Session::builder(env()?).map_err(|e| e.to_string())?;
     // Two threads, and no busy-spinning between frames: idle threads sleep.
     b = b.with_intra_threads(2).map_err(|e| e.to_string())?;

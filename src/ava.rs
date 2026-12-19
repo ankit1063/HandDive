@@ -56,8 +56,55 @@ const FILES: &[&str] = &[
     "loading/10.mp3",
 ];
 
-/// Called with each heard turn (16 kHz mono); returns (spoken reply, log line).
-pub type Handler = fn(&[f32]) -> String;
+/// Called with each heard turn (16 kHz mono). It calls `say` for every line
+/// Ava should speak, as soon as it is known ("Opening YouTube." before the
+/// action, "Done, it is open." once it is verified), so speech and action stay in step.
+pub type Handler = fn(&[f32], &(dyn Fn(String) + Sync));
+
+/// Commands for Ava's face and body, picked up by her page (assets/ava/control.js).
+static CTL: std::sync::Mutex<Vec<serde_json::Value>> = std::sync::Mutex::new(Vec::new());
+/// Where your face is in the camera (selfie view, 0..1) and when it was seen.
+static FACE: std::sync::Mutex<Option<(f32, f32, std::time::Instant)>> = std::sync::Mutex::new(None);
+const CONTROL: &str = include_str!("../assets/ava/control.js");
+
+/// Queue a command for Ava: {"mood":"happy"}, {"gesture":"thumbup"},
+/// {"emoji":"\u{1f914}"}, {"glasses":false}.
+pub fn cmd(v: serde_json::Value) {
+    let mut q = CTL.lock().unwrap();
+    if q.len() < 32 {
+        q.push(v);
+    }
+}
+
+/// Your face, for Ava's eyes.
+pub fn face(x: f32, y: f32) {
+    *FACE.lock().unwrap() = Some((x, y, std::time::Instant::now()));
+}
+
+/// Reads a channel of byte chunks as one stream (a chunked HTTP body).
+struct ChanReader {
+    rx: crossbeam_channel::Receiver<Vec<u8>>,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl Read for ChanReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        while self.pos >= self.buf.len() {
+            match self.rx.recv() {
+                Ok(b) => {
+                    self.buf = b;
+                    self.pos = 0;
+                }
+                Err(_) => return Ok(0),
+            }
+        }
+        let n = out.len().min(self.buf.len() - self.pos);
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
 
 static HANDLER: OnceLock<Handler> = OnceLock::new();
 static SERVING: AtomicBool = AtomicBool::new(false);
@@ -133,7 +180,10 @@ fn page() -> Option<Vec<u8>> {
         .lines()
         .filter(|l| !l.contains("fonts.googleapis.com") && !l.contains("fonts.gstatic.com"))
         .collect();
-    let out = remove_font_link(&kept.join("\n"));
+    let out = remove_font_link(&kept.join("\n")).replace(
+        "</body>",
+        "<script type=\"module\" src=\"./handdive-control.js\"></script>\n</body>",
+    );
     Some(out.into_bytes())
 }
 
@@ -212,22 +262,65 @@ fn handle(mut req: tiny_http::Request) {
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect();
             ABORT.store(false, Ordering::Relaxed);
-            let text = HANDLER.get().map(|h| h(&pcm)).unwrap_or_default();
-            let audio = if text.is_empty() || aborted() {
-                String::new()
-            } else {
-                crate::speech::synthesize(&text, 24_000)
-                    .map(|s| b64(&s.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()))
-                    .unwrap_or_default()
+            // One JSON line per spoken line, streamed as the agent works.
+            let (tx, rx) = crossbeam_channel::unbounded::<Vec<u8>>();
+            std::thread::spawn(move || {
+                let say = move |line: String| {
+                    if line.trim().is_empty() || aborted() {
+                        return;
+                    }
+                    let audio = crate::speech::synthesize(&line, 24_000)
+                        .map(|s| b64(&s.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()))
+                        .unwrap_or_default();
+                    let _ = tx.send(
+                        format!(
+                            "{}\n",
+                            json!({ "text": format!("{line} "), "audio": audio })
+                        )
+                        .into_bytes(),
+                    );
+                };
+                if let Some(h) = HANDLER.get() {
+                    h(&pcm, &say);
+                }
+            });
+            let h = |k: &str, v: &str| {
+                tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()).unwrap()
             };
+            let resp = tiny_http::Response::new(
+                tiny_http::StatusCode(200),
+                vec![
+                    h("Content-Type", "application/x-ndjson"),
+                    h("Cache-Control", "no-cache"),
+                ],
+                ChanReader {
+                    rx,
+                    buf: vec![],
+                    pos: 0,
+                },
+                None,
+                None,
+            );
+            let _ = req.respond(resp);
+        }
+        ("GET", "api/ctl") => {
+            let cmds: Vec<serde_json::Value> = std::mem::take(&mut *CTL.lock().unwrap());
+            let face = FACE
+                .lock()
+                .unwrap()
+                .filter(|f| f.2.elapsed().as_millis() < 1500)
+                .map(|f| json!({ "x": f.0, "y": f.1 }));
             respond(
                 req,
                 200,
                 "application/json",
-                json!({ "text": text, "audio": audio })
+                json!({ "cmds": cmds, "face": face })
                     .to_string()
                     .into_bytes(),
             )
+        }
+        ("GET", "handdive-control.js") => {
+            respond(req, 200, mime(path), CONTROL.as_bytes().to_vec())
         }
         ("GET", "workers/model-worker.js") => {
             respond(req, 200, mime(path), BRIDGE.as_bytes().to_vec())
@@ -257,6 +350,7 @@ fn browser() -> Option<PathBuf> {
 /// Show Ava in her own small window (an app window of Chrome or Edge with a
 /// private profile in HandDive's folder).
 pub fn open() -> Result<(), String> {
+    CTL.lock().unwrap().clear();
     if let Some(h) = crate::platform::find_window_titled(TITLE) {
         crate::platform::focus_window(h);
         return Ok(());

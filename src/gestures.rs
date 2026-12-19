@@ -50,13 +50,15 @@ const PINCH_OFF: f32 = 0.42;
 const DRAG_AFTER_S: f32 = 0.38;
 /// Active zones of the mirrored camera frame that map onto the whole screen.
 /// A smaller zone means a smaller hand movement crosses the whole screen.
-const ZONES: [(f32, f32, f32, f32); 3] = [
+const ZONES: [(f32, f32, f32, f32); 4] = [
     (0.15, 0.85, 0.15, 0.80), // normal
-    (0.25, 0.75, 0.22, 0.68), // wide reach (default)
-    (0.32, 0.68, 0.28, 0.60), // max reach: small wrist moves
+    (0.25, 0.75, 0.22, 0.68), // wide reach
+    (0.32, 0.68, 0.28, 0.60), // max reach: small wrist moves (default)
+    (0.38, 0.62, 0.33, 0.55), // ultra: a finger's worth of movement crosses the screen
 ];
-pub const RANGE_NAMES: [&str; 3] = ["Normal", "Wide", "Max"];
-static RANGE: AtomicU8 = AtomicU8::new(1);
+pub const RANGE_NAMES: [&str; 4] = ["Normal", "Wide", "Max", "Ultra"];
+pub const DEFAULT_RANGE: usize = 2;
+static RANGE: AtomicU8 = AtomicU8::new(DEFAULT_RANGE as u8);
 
 pub fn range() -> usize {
     RANGE.load(Ordering::Relaxed) as usize % ZONES.len()
@@ -167,6 +169,8 @@ pub struct Engine {
     hold: (Pose, f32, bool),
     start: Instant,
     pub cursor: (f32, f32),
+    /// Thumb and index are closing in (not yet a pinch): lock onto a target.
+    pub armed: bool,
 }
 
 impl Default for Engine {
@@ -190,6 +194,7 @@ impl Engine {
             hold: (Pose::Other, 0.0, false),
             start: Instant::now(),
             cursor: (0.5, 0.5),
+            armed: false,
         }
     }
 
@@ -215,6 +220,7 @@ impl Engine {
             self.pinch = None;
             self.middle = false;
             self.ring = false;
+            self.armed = false;
             self.scroll_y = None;
             self.hold = (Pose::Other, t, false);
             self.fx.reset();
@@ -267,6 +273,7 @@ impl Engine {
 
         let (x, y) = (self.fx.filter(sx, dt), self.fy.filter(sy, dt));
         self.cursor = (x, y);
+        self.armed = self.pinch.is_none() && pinch_i < PINCH_ON * 1.7;
         out.push(Intent::Move(x, y));
 
         // Debounce: a pinch must hold for two frames, and clicks are at least 250 ms apart.
@@ -471,7 +478,7 @@ mod tests {
         for k in 0..10 {
             e.step(Some(&h), k as f32 * 0.033, &mut out);
         }
-        set_range(1);
+        set_range(DEFAULT_RANGE);
         assert!(e.cursor.0 > 0.95, "cursor {:?}", e.cursor);
     }
 

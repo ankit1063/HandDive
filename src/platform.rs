@@ -161,6 +161,12 @@ pub fn is_window(h: isize) -> bool {
     imp::is_window(h)
 }
 
+/// Ctrl+Shift+Space from anywhere: bring HandDive forward to type a command
+/// or a correction (voice and typed text share one conversation). Blocks.
+pub fn typing_hotkey() {
+    imp::typing_hotkey()
+}
+
 /// Ask a window to close (WM_CLOSE).
 pub fn close_window(h: isize) {
     imp::close_window(h)
@@ -413,6 +419,33 @@ mod imp {
         unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd(h))).as_bool() }
     }
 
+    pub fn typing_hotkey() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, VK_SPACE,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY};
+        unsafe {
+            if RegisterHotKey(
+                None,
+                0x4844,
+                MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
+                VK_SPACE.0 as u32,
+            )
+            .is_err()
+            {
+                return; // another app owns the shortcut
+            }
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                if msg.message == WM_HOTKEY {
+                    if let Some(h) = super::find_window_titled(super::DOCK_TITLE) {
+                        focus(h);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn close_window(h: isize) {
         use windows::Win32::Foundation::{LPARAM, WPARAM};
         use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
@@ -480,6 +513,7 @@ mod imp {
     pub fn set_opacity(_: isize, _: u8) {}
     pub fn set_topmost(_: isize, _: bool) {}
     pub fn close_window(_: isize) {}
+    pub fn typing_hotkey() {}
     pub fn embed(_: isize, _: isize) {}
     pub fn move_child(_: isize, _: i32, _: i32, _: i32, _: i32) {}
     pub fn client(_: isize) -> Option<(i32, i32, f32)> {
