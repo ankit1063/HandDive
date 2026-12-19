@@ -215,6 +215,36 @@ Short spoken commands never touch a model ("scroll down", "new tab", "go back", 
 Questions ("what is on my screen?", "what's the capital of France?") are answered out loud by LFM3-1.7B.
 Risky steps (closing windows, deleting, paying, sending, `win+…` chords) wait for a 👍.
 
+## Sharing the screen with the agent
+
+HandDive draws on top of your screen with two click-through windows that never take focus, using the
+HandDive reticle set:
+
+| Reticle | When |
+|---|---|
+| **Gesture glide** (teal crosshair) | your open hand moves the cursor |
+| **Pinch target** (locked ring + `SNAP: Images`) | thumb and index close in on an element |
+| **Agent drive** (blue ring + `CLICK · laya`) | the agent is about to act, and why it chose that element |
+| **Safety gate** (amber ring + `HOLD FOR 👍`) | a risky step waits for your thumbs-up |
+
+- **Do it / Show me.** In *Show me* the agent circles each step, captions it and says it, and you click
+  it yourself: a way to learn a workflow instead of watching it happen.
+- **Speed profiles.** *Safe glide* moves the cursor visibly to its target (`cursor_glide_ms` = 420),
+  *Fast* snaps straight to the UI Automation centre.
+- **Human always wins.** Move the mouse while the agent is gliding and it stops at once, yields to you
+  for 1.5 s and its reticle turns amber. Esc Esc still stops everything.
+- **Magnetic snap.** While your hand steers, the cursor is pulled gently toward the centre of the button
+  under it (from the window's accessibility tree, refreshed about once a second only while a hand is
+  in view). As thumb and index close in, the reticle locks onto that button, so the pinch lands on its
+  centre instead of on hand tremor. The click fires on a clean pinch.
+- **Reach.** *Max* is now the default, and *Ultra* moves the cursor across the whole screen with about a
+  finger's worth of hand movement.
+- **Action log** (off by default, metadata only): held, cancelled, failed and taken-over actions go to
+  `%LOCALAPPDATA%\HandDive\audit.log`, to debug bad plans.
+- The footer shows live **CPU, app RAM, GPU load and VRAM**.
+
+`handdive overlay-test` shows each reticle for a few seconds.
+
 ## Quick start (Windows 10/11)
 
 ```powershell

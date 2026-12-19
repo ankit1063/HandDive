@@ -37,6 +37,9 @@ struct Metrics {
     ttft: String,
     decode: String,
     brain: String,
+    /// Live resources: "CPU 7% · RAM 230 MB · GPU 12% · VRAM 3.1/8 GB".
+    cpu: String,
+    gpu: String,
 }
 
 enum Msg {
@@ -260,17 +263,73 @@ fn draw_preview(img: &camera::Image, hand: Option<&Hand>, pinch: bool) -> Vec<u8
     out
 }
 
-fn apply(intents: &mut Vec<Intent>, scripted: bool) {
+/// Clickable elements of the window you are working in, refreshed about once
+/// a second while your hand is in view (for the magnetic snap).
+static UIA: Mutex<Vec<crate::observe::Element>> = Mutex::new(Vec::new());
+static HAND_SEEN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The element under (or within 18 px of) a screen point, smallest first.
+fn element_at(px: i32, py: i32) -> Option<crate::observe::Element> {
+    let els = UIA.lock().unwrap();
+    els.iter()
+        .filter(|e| e.kind == "click" || e.kind == "fill")
+        .filter(|e| {
+            px >= e.x - 18 && px <= e.x + e.w + 18 && py >= e.y - 18 && py <= e.y + e.h + 18
+        })
+        .filter(|e| e.w < 900 && e.h < 400)
+        .min_by_key(|e| e.w * e.h)
+        .cloned()
+}
+
+/// Magnetic UI-tree snap: a soft pull toward the centre of the element under
+/// the hand cursor, and a hard lock while thumb and index close in, so the
+/// pinch lands on the element's centre instead of on hand tremor.
+fn magnet(px: i32, py: i32, armed: bool) -> (i32, i32, Option<crate::observe::Element>) {
+    let Some(e) = element_at(px, py) else {
+        return (px, py, None);
+    };
+    let (cx, cy) = (e.x + e.w / 2, e.y + e.h / 2);
+    if armed {
+        return (cx, cy, Some(e));
+    }
+    let pull = 0.35;
+    (
+        px + ((cx - px) as f32 * pull) as i32,
+        py + ((cy - py) as f32 * pull) as i32,
+        Some(e),
+    )
+}
+
+fn apply(intents: &mut Vec<Intent>, scripted: bool, armed: bool) {
     let s = shared();
     let live = s.live.load(Ordering::Relaxed);
     for it in intents.drain(..) {
         match it {
             Intent::Move(x, y) if live => {
                 platform::note_hand_move();
+                HAND_SEEN_MS.store(platform::now_ms(), Ordering::Relaxed);
+                let (w, h) = s.exec.display().unwrap_or((1920, 1080));
+                let (px, py) = ((x * (w - 1) as f32) as i32, (y * (h - 1) as f32) as i32);
+                let (mx, my, el) = magnet(px, py, armed);
                 act(Action::Move {
-                    x: x as f64,
-                    y: y as f64,
-                })
+                    x: mx as f64 / (w - 1) as f64,
+                    y: my as f64 / (h - 1) as f64,
+                });
+                // The reticle: glide while travelling, a locked ring + label on approach.
+                match (&el, armed) {
+                    (Some(e), true) => crate::overlay::reticle(
+                        mx,
+                        my,
+                        crate::overlay::Reticle::Pinch,
+                        format!("SNAP: {}", e.label.chars().take(28).collect::<String>()),
+                    ),
+                    _ => crate::overlay::reticle(
+                        mx,
+                        my,
+                        crate::overlay::Reticle::Glide,
+                        String::new(),
+                    ),
+                }
             }
             Intent::Click if live => act(Action::Click {
                 x: None,
@@ -429,7 +488,10 @@ fn hands_worker() {
                 Some(p) => format!("{p:?}"),
             }));
         }
-        apply(&mut intents, false);
+        apply(&mut intents, false, engine.armed);
+        if hand.is_none() && last_pose.is_none() {
+            crate::overlay::hide_reticle();
+        }
         if n % 2 == 0 {
             s.preview.set(
                 PREVIEW.0 as u32,
@@ -958,7 +1020,7 @@ fn demo_worker() {
             Some(Pose::Open | Pose::Other) => "Hand (scripted)".into(),
             Some(p) => format!("{p:?} (scripted)"),
         }));
-        apply(&mut intents, true);
+        apply(&mut intents, true, false);
         s.preview.set(
             PREVIEW.0 as u32,
             PREVIEW.1 as u32,
@@ -1092,6 +1154,47 @@ fn setup(st: &mut State, waker: Waker) {
     spawn("audio", audio_worker);
     spawn("agent", agent_worker);
     spawn("snap", snap_worker);
+    crate::overlay::start();
+    // Elements under your hand, for the magnetic snap (only while a hand is in view).
+    spawn("uia", || {
+        loop {
+            std::thread::sleep(Duration::from_millis(1100));
+            let s = shared();
+            if !s.cam_run.load(Ordering::Relaxed)
+                || platform::now_ms().saturating_sub(HAND_SEEN_MS.load(Ordering::Relaxed)) > 2000
+            {
+                continue;
+            }
+            let t = crate::observe::elements(platform::target(), 150, 250);
+            *UIA.lock().unwrap() = t.elements;
+        }
+    });
+    // Live resource use for the footer: this app's CPU share and RAM, the GPU.
+    spawn("resources", || {
+        let mut prev: Option<(u64, u64)> = None;
+        loop {
+            let cpu = crate::sysinfo::cpu_sample(&mut prev);
+            let (ram, _) = platform::memory();
+            let gpu = crate::sysinfo::gpu();
+            {
+                let mut m = shared().metrics.lock().unwrap();
+                m.cpu = format!(
+                    "{}% \u{b7} {} MB",
+                    cpu.map(|c| c.to_string()).unwrap_or("-".into()),
+                    ram / 1_048_576
+                );
+                m.gpu = gpu
+                    .map(|(u, used, total)| {
+                        format!("{u}% \u{b7} {:.1}/{:.0} GB", used / 1024.0, total / 1024.0)
+                    })
+                    .unwrap_or_default();
+            }
+            if let Some(w) = shared().waker.get() {
+                w();
+            }
+            std::thread::sleep(Duration::from_secs(3));
+        }
+    });
     spawn("avatar", avatar_worker);
     // See-through and on top, so you can watch it work on what is behind.
     spawn("window", || {
@@ -1171,6 +1274,8 @@ fn poll(st: &mut State, _: f64, _: &mut Tx) -> bool {
         || brain_on != st.brain_on
         || live != st.live
         || m.ttft != st.metrics.ttft
+        || m.cpu != st.metrics.cpu
+        || m.gpu != st.metrics.gpu
     {
         st.metrics = m;
         st.brain_on = brain_on;
@@ -1390,6 +1495,63 @@ fn view(st: &State, _: &mut Cx<State>) -> El {
                     );
                 },
             ),
+        );
+    let assist_row = row()
+        .gap(6.0)
+        .child(
+            pill(
+                if crate::assist::mode() == crate::assist::Mode::ShowMe { "Show me" } else { "Do it" },
+                true,
+                crate::assist::mode() == crate::assist::Mode::ShowMe,
+            )
+            .on_press(|_: &mut State| {
+                let show = crate::assist::mode() == crate::assist::Mode::DoIt;
+                crate::assist::set_mode(if show { crate::assist::Mode::ShowMe } else { crate::assist::Mode::DoIt });
+                log(
+                    "done",
+                    if show {
+                        "Show me: I will circle each step and say it, and you click"
+                    } else {
+                        "Do it: I will do the steps myself"
+                    },
+                );
+            }),
+        )
+        .child(
+            pill(
+                if crate::assist::fast() { "Speed: Fast" } else { "Speed: Safe glide" },
+                true,
+                false,
+            )
+            .on_press(|_: &mut State| {
+                crate::assist::set_fast(!crate::assist::fast());
+            }),
+        )
+        .child(pill("Overlay", crate::overlay::enabled(), false).on_press(|_: &mut State| {
+            crate::overlay::set_enabled(!crate::overlay::enabled());
+        }))
+        .child(
+            pill(
+                &if crate::assist::audit_on() {
+                    format!("Action log ({})", crate::assist::audit_count())
+                } else {
+                    "Action log off".into()
+                },
+                crate::assist::audit_on(),
+                false,
+            )
+            .on_press(|_: &mut State| {
+                let on = !crate::assist::audit_on();
+                crate::assist::set_audit(on);
+                log(
+                    "done",
+                    if on {
+                        "Action log on: held, cancelled and failed actions go to %LOCALAPPDATA%\\HandDive\\audit.log"
+                    } else {
+                        "Action log off"
+                    },
+                );
+            }),
         );
     let toggles = row()
         .gap(6.0)
@@ -1685,6 +1847,10 @@ fn view(st: &State, _: &mut Cx<State>) -> El {
         ))
         .child(metric("model", m.ttft.clone()))
         .child(metric("decode", m.decode.clone()));
+    let resources = row()
+        .gap(12.0)
+        .child(metric("CPU \u{b7} app RAM", m.cpu.clone()))
+        .child(metric("GPU", m.gpu.clone()));
 
     let main = col()
         .w_full()
@@ -1697,17 +1863,15 @@ fn view(st: &State, _: &mut Cx<State>) -> El {
         .child(window_row)
         .child(pills)
         .child(toggles)
+        .child(assist_row)
         // Ava (3D) replaces the small face when she is shown.
         .child(if ava_shown() { el() } else { face })
-        // With Ava shown, the camera preview only takes room while it is on.
-        .child(if ava_shown() && !st.camera {
-            el()
-        } else {
-            stage
-        })
+        // The camera preview only takes room while the camera is on.
+        .child(if st.camera { stage } else { el() })
         .child(if st.show_legend { legend_grid } else { el() })
         .child(brain_box.grow(1.0).shrink().min_h(0.0))
-        .child(footer);
+        .child(footer)
+        .child(resources);
     // Ava's 3D window sits over this reserved strip at the top of the window.
     col()
         .w_full()

@@ -7,7 +7,7 @@
 use crate::brain::{Brain, Timing};
 use crate::input::{self, Action, Executor};
 use crate::observe::{self, Element};
-use crate::{ava, launch, laya, platform, speech, sysinfo};
+use crate::{assist, ava, launch, laya, overlay, platform, speech, sysinfo};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -310,16 +310,88 @@ fn screen_text(title: &str, els: &[Element]) -> String {
     s
 }
 
+/// The element an action targets, if it has one.
+fn target<'a>(a: &Action, els: &'a [Element]) -> Option<&'a Element> {
+    match a {
+        Action::ClickElement { id } | Action::FillElement { id, .. } => {
+            els.iter().find(|e| e.id == *id)
+        }
+        _ => None,
+    }
+}
+
 fn perform(exec: &Executor, host: &dyn Host, a: &Action, els: &[Element]) -> Result<bool, String> {
+    if assist::yielding() {
+        return Err("you have the mouse; I'm waiting".into());
+    }
     if let Some(reason) = input::risk(a, els) {
         let q = format!("{} \u{2014} {reason}. Go ahead?", describe(a, els));
+        assist::audit("held", &q);
+        if let Some(e) = target(a, els) {
+            overlay::reticle(
+                e.x + e.w / 2,
+                e.y + e.h / 2,
+                overlay::Reticle::Gate,
+                "HOLD FOR \u{1f44d}",
+            );
+            overlay::annotate(vec![(e.x, e.y, e.w, e.h, e.label.clone())], &q, 30.0);
+        }
         speech::say(format!("Should I {}?", describe(a, els)));
-        if !host.confirm(q) {
+        let yes = host.confirm(q.clone());
+        overlay::clear_annotations();
+        if !yes {
+            assist::audit("cancelled", &q);
             host.event(Event::Log("note", "Cancelled by you.".into()));
             return Ok(false);
         }
     }
-    exec.run(a, els).map(|_| true)
+    let r = exec.run(a, els).map(|_| true);
+    if let Err(e) = &r {
+        assist::audit("failed", &format!("{}: {e}", describe(a, els)));
+    }
+    r
+}
+
+/// Before an on-screen step: ring the target and caption it. In "Show me"
+/// mode this is all that happens, and the step is spoken instead of done.
+/// Returns true when the step should be performed.
+fn preview(a: &Action, els: &[Element], how: &str) -> bool {
+    let what = describe(a, els);
+    let verb = match a {
+        Action::FillElement { .. } => "TYPE",
+        Action::Key { .. } => "KEYS",
+        Action::Scroll { .. } => "SCROLL",
+        _ => "CLICK",
+    };
+    let source = how.split(' ').next().unwrap_or("");
+    assist::set_intent(format!("{verb} \u{b7} {source}"));
+    if let Some(e) = target(a, els) {
+        overlay::annotate(
+            vec![(e.x, e.y, e.w, e.h, format!("{verb} \u{b7} {source}"))],
+            what.clone(),
+            2.5,
+        );
+        if assist::mode() == assist::Mode::ShowMe {
+            overlay::reticle(
+                e.x + e.w / 2,
+                e.y + e.h / 2,
+                overlay::Reticle::Agent,
+                "SHOW ME",
+            );
+            overlay::annotate(
+                vec![(e.x, e.y, e.w, e.h, format!("here \u{b7} {source}"))],
+                format!("Show me: {what}"),
+                8.0,
+            );
+            speech::say(format!("{what}. It's here, I've circled it."));
+            return false;
+        }
+    } else if assist::mode() == assist::Mode::ShowMe {
+        overlay::caption(format!("Show me: {what}"), 6.0);
+        speech::say(format!("Next step: {what}."));
+        return false;
+    }
+    true
 }
 
 fn finish(host: &dyn Host, kind: &'static str, spoken: &str, log: String) {
@@ -833,7 +905,16 @@ pub fn run(
             std::thread::sleep(Duration::from_millis(1200));
             continue;
         }
-        if !perform(exec, host, &a, &tree.elements)? {
+        if !preview(&a, &tree.elements, &how) {
+            host.event(Event::Log(
+                "system 0",
+                format!("show me: {what} \u{b7} {how}"),
+            ));
+            return Ok(()); // "Show me" teaches one step at a time
+        }
+        let done = perform(exec, host, &a, &tree.elements)?;
+        overlay::hide_reticle();
+        if !done {
             return Ok(());
         }
         host.event(Event::Log(

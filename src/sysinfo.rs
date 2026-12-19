@@ -30,6 +30,40 @@ pub fn disk() -> Option<(f64, f64)> {
     imp::disk()
 }
 
+/// System CPU load since the last call (non-blocking; first call gives None).
+pub fn cpu_sample(prev: &mut Option<(u64, u64)>) -> Option<u32> {
+    let now = imp::times()?;
+    let out = prev.map(|(i0, t0)| {
+        let total = now.1.saturating_sub(t0).max(1);
+        (100 - (now.0.saturating_sub(i0) * 100 / total)).min(100) as u32
+    });
+    *prev = Some(now);
+    out
+}
+
+/// NVIDIA GPU: (utilisation %, VRAM used MB, VRAM total MB), via nvidia-smi.
+pub fn gpu() -> Option<(u32, f64, f64)> {
+    let mut c = std::process::Command::new("nvidia-smi");
+    c.args([
+        "--query-gpu=utilization.gpu,memory.used,memory.total",
+        "--format=csv,noheader,nounits",
+    ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000);
+    }
+    let out = c.output().ok()?;
+    let s = String::from_utf8_lossy(&out.stdout);
+    let v: Vec<f64> = s
+        .lines()
+        .next()?
+        .split(',')
+        .filter_map(|x| x.trim().parse().ok())
+        .collect();
+    (v.len() == 3).then(|| (v[0] as u32, v[1], v[2]))
+}
+
 fn task_manager() -> Action {
     Action::Launch {
         program: "taskmgr.exe".into(),
@@ -121,7 +155,7 @@ mod imp {
         })
     }
 
-    fn times() -> Option<(u64, u64)> {
+    pub fn times() -> Option<(u64, u64)> {
         let (mut idle, mut kernel, mut user) = (
             FILETIME::default(),
             FILETIME::default(),
@@ -178,6 +212,9 @@ mod imp {
     }
     pub fn local_time() -> (u16, u16) {
         (0, 0)
+    }
+    pub fn times() -> Option<(u64, u64)> {
+        None
     }
 }
 
